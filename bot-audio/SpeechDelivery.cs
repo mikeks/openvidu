@@ -87,7 +87,7 @@ public sealed class SpeechDelivery : BackgroundService
         using var multipart=new MultipartFormDataContent();
         var audio=new ByteArrayContent(speech.Wav); audio.Headers.ContentType=new MediaTypeHeaderValue("audio/wav");
         multipart.Add(audio,"audio","speech.wav");
-        multipart.Add(new StringContent(JsonSerializer.Serialize(new { locales=new[]{speech.Result.Assignment.Language} }),Encoding.UTF8,"application/json"),"definition");
+        multipart.Add(new StringContent(JsonSerializer.Serialize(new { locales=new[]{speech.Result.Assignment.Language}, profanityFilterMode="None" }),Encoding.UTF8,"application/json"),"definition");
         request.Content=multipart;
         using var response=await http.SendAsync(request,stop); response.EnsureSuccessStatusCode();
         using var json=JsonDocument.Parse(await response.Content.ReadAsStringAsync(stop));

@@ -20,6 +20,8 @@ public static class SpeechAnalysisTest
             Check(request.RequestUri!.Scheme=="https" && request.Headers.Contains("Ocp-Apim-Subscription-Key"),"Azure credentials in HTTPS header");
             var parts=(MultipartFormDataContent)request.Content!;
             Audio=await parts.First().ReadAsByteArrayAsync(stop);
+            using var definition=JsonDocument.Parse(await parts.Last().ReadAsStringAsync(stop));
+            Check(definition.RootElement.GetProperty("profanityFilterMode").GetString()=="None","Azure masking explicitly disabled");
             return new(HttpStatusCode.OK) { Content=new StringContent("{\"combinedPhrases\":[{\"text\":\"Test transcript.\"}]}") };
         }
     }
