@@ -22,6 +22,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CompletableFuture;
+import io.openvidu.server.kurento.endpoint.PublisherEndpoint;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -64,6 +66,17 @@ public class KurentoSession extends Session {
 
 	private Object pipelineCreateLock = new Object();
 	private Object pipelineReleaseLock = new Object();
+    private final Set<PublisherEndpoint> evidencePublishers = ConcurrentHashMap.newKeySet();
+    private boolean evidencePipelineClosing;
+
+    public void registerEvidencePublisher(PublisherEndpoint publisher) {
+        synchronized (pipelineReleaseLock) {
+            if (evidencePipelineClosing) throw new IllegalStateException("Pipeline is closing");
+            evidencePublishers.add(publisher);
+        }
+    }
+
+    public void unregisterEvidencePublisher(PublisherEndpoint publisher) { evidencePublishers.remove(publisher); }
 
 	public final ConcurrentHashMap<String, String> publishedStreamIds = new ConcurrentHashMap<>();
 
@@ -247,6 +260,15 @@ public class KurentoSession extends Session {
 	}
 
 	private void closePipeline(Runnable callback) {
+        synchronized (pipelineReleaseLock) {
+            evidencePipelineClosing = true;
+            CompletableFuture<?>[] detached = evidencePublishers.stream()
+                    .map(PublisherEndpoint::closeEvidenceRecorders).toArray(CompletableFuture[]::new);
+            CompletableFuture.allOf(detached).thenRun(() -> closeDisconnectedPipeline(callback));
+        }
+    }
+
+    private void closeDisconnectedPipeline(Runnable callback) {
 		synchronized (pipelineReleaseLock) {
 			if (pipeline == null) {
 				if (callback != null) {
@@ -261,6 +283,8 @@ public class KurentoSession extends Session {
 					public void onSuccess(Void result) throws Exception {
 						log.debug("SESSION {}: Released Pipeline", sessionId);
 						pipeline = null;
+                        evidencePublishers.clear();
+                        evidencePipelineClosing = false;
 						pipelineLatch = new CountDownLatch(1);
 						pipelineCreationErrorCause = null;
 						if (callback != null) {
@@ -272,6 +296,8 @@ public class KurentoSession extends Session {
 					public void onError(Throwable cause) throws Exception {
 						log.warn("SESSION {}: Could not successfully release Pipeline", sessionId, cause);
 						pipeline = null;
+                        evidencePublishers.clear();
+                        evidencePipelineClosing = false;
 						pipelineLatch = new CountDownLatch(1);
 						pipelineCreationErrorCause = null;
 						if (callback != null) {

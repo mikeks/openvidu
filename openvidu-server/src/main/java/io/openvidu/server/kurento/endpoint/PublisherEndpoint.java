@@ -26,6 +26,8 @@ import java.util.Map.Entry;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CompletableFuture;
+import org.kurento.client.RecorderEndpoint;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -75,6 +77,27 @@ public class PublisherEndpoint extends MediaEndpoint {
 	private Map<String, MediaElement> elements = new HashMap<String, MediaElement>();
 	private LinkedList<String> elementIds = new LinkedList<String>();
 	private boolean connected = false;
+    private EvidenceRecorderConnections evidenceRecorders = new EvidenceRecorderConnections();
+    private boolean evidenceRetired;
+
+    public synchronized void inheritEvidenceRecorders(PublisherEndpoint previous) {
+        synchronized (previous) {
+            previous.evidenceRetired = true;
+            this.evidenceRecorders = previous.evidenceRecorders;
+        }
+    }
+
+    public synchronized void connectEvidenceRecorder(RecorderEndpoint recorder) {
+        if (isDisposed() || evidenceRetired) throw new IllegalStateException("Publisher disposed or replaced");
+        if (!connected) innerConnect(true);
+        evidenceRecorders.connect(passThru, recorder);
+    }
+
+    public CompletableFuture<Void> disconnectEvidenceRecorder(RecorderEndpoint recorder) {
+        return evidenceRecorders.disconnect(recorder);
+    }
+
+    public CompletableFuture<Void> closeEvidenceRecorders() { return evidenceRecorders.close(); }
 
 	private Map<String, ListenerSubscription> elementsErrorSubscriptions = new HashMap<String, ListenerSubscription>();
 

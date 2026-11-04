@@ -156,6 +156,7 @@ public class MediaEndpointLifecycleTest {
 		KurentoParticipant sender = mock(KurentoParticipant.class);
 		when(sender.getParticipantPublicId()).thenReturn("sender");
 		PublisherEndpoint publisher = mock(PublisherEndpoint.class);
+        when(publisher.closeEvidenceRecorders()).thenReturn(java.util.concurrent.CompletableFuture.completedFuture(null));
 		publisher.closingLock = new java.util.concurrent.locks.ReentrantReadWriteLock();
 		when(sender.getPublisher()).thenReturn(publisher);
 		ReflectionTestUtils.setField(sender, "streaming", true);
@@ -195,6 +196,7 @@ public class MediaEndpointLifecycleTest {
 	@Test public void publisherLockTimeoutStillReleases() throws Exception {
 		KurentoParticipant participant = participant();
 		PublisherEndpoint publisher = mock(PublisherEndpoint.class);
+        when(publisher.closeEvidenceRecorders()).thenReturn(java.util.concurrent.CompletableFuture.completedFuture(null));
 		publisher.closingLock = mock(ReadWriteLock.class);
 		publisher.cancelStatsLoop = new java.util.concurrent.atomic.AtomicBoolean();
 		Lock lock = mock(Lock.class);

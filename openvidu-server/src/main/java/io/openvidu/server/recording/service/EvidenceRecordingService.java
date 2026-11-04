@@ -29,6 +29,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import org.kurento.client.ErrorEvent;
+import org.kurento.client.Continuation;
 import org.kurento.client.EventListener;
 import org.kurento.client.ListenerSubscription;
 import org.kurento.client.MediaFlowState;
@@ -64,12 +65,17 @@ public class EvidenceRecordingService {
 	private static final long MIN_CUT_DURATION_MS = 1000;
 	private static final long MIN_CUT_FILE_BYTES = 1024;
 	private static final long RECORDER_STOP_TIMEOUT_MS = TimeUnit.SECONDS.toMillis(15);
+    private final long recorderStopTimeoutMs;
+
+    public EvidenceRecordingService() { this(RECORDER_STOP_TIMEOUT_MS); }
+    EvidenceRecordingService(long recorderStopTimeoutMs) { this.recorderStopTimeoutMs = recorderStopTimeoutMs; }
 	private static final long RECORDER_STOP_DELAY_MS = TimeUnit.SECONDS.toMillis(30);
 	private static final long EVIDENCE_KMS_BACKOFF_MS = TimeUnit.MINUTES.toMillis(1);
 	private static final int EVIDENCE_QUEUE_CAPACITY = 100;
 	private static final File EVIDENCE_LOG_FILE = new File(BASE_PATH + "evidence-recording.log");
 
 	private final Map<String, RecorderEndpoint> activeRecorders = new ConcurrentHashMap<>();
+    private final Map<String, PublisherEndpoint> manualRecorderPublishers = new ConcurrentHashMap<>();
 	private final Map<String, ActiveEvidenceRecording> activeEvidenceRecordings = new ConcurrentHashMap<>();
 	private final Map<String, PendingEvidenceStart> pendingEvidenceStarts = new ConcurrentHashMap<>();
 	private final AtomicLong evidenceDisabledUntilMs = new AtomicLong(0);
@@ -98,6 +104,7 @@ public class EvidenceRecordingService {
 			return "publisher-has-no-audio";
 		}
 
+        RecorderEndpoint recorder = null;
 		try {
 			File dir = new File(BASE_PATH + session.getSessionId());
 			dir.mkdirs();
@@ -106,13 +113,14 @@ public class EvidenceRecordingService {
 
 			MediaPipeline pipeline = publisher.getPipeline();
 
-			RecorderEndpoint recorder = new RecorderEndpoint.Builder(pipeline, "file://" + filePath)
+            recorder = new RecorderEndpoint.Builder(pipeline, "file://" + filePath)
 					.withMediaProfile(MediaProfileSpecType.WEBM_AUDIO_ONLY).build();
 
-			publisher.connect(recorder, MediaType.AUDIO, false);
+            publisher.connectEvidenceRecorder(recorder);
 			recorder.record();
 
 			activeRecorders.put(key, recorder);
+            manualRecorderPublishers.put(key, publisher);
 
 			log.info("MK evidence recording START session={} connectionId={} file={}", session.getSessionId(),
 					connectionId, filePath);
@@ -120,6 +128,7 @@ public class EvidenceRecordingService {
 			return filePath;
 
 		} catch (Exception e) {
+            releaseFailedStart(publisher, recorder);
 			log.error("MK evidence recording START failed session={} connectionId={}", session.getSessionId(),
 					connectionId, e);
 			return "error: " + e.getMessage();
@@ -129,14 +138,20 @@ public class EvidenceRecordingService {
 	public synchronized String stop(String sessionId, String connectionId) {
 		String key = sessionId + ":" + connectionId;
 		RecorderEndpoint recorder = activeRecorders.remove(key);
+        PublisherEndpoint publisher = manualRecorderPublishers.remove(key);
 
 		if (recorder == null) {
 			return "not-recording";
 		}
 
 		try {
-			recorder.stop();
-			recorder.release();
+            publisher.disconnectEvidenceRecorder(recorder).thenRunAsync(() -> {
+                try { recorder.stop(); }
+                finally { recorder.release(); }
+            }, evidenceKurentoExecutor).exceptionally(error -> {
+                log.error("MK manual evidence stop failed session={} connectionId={}", sessionId, connectionId, error);
+                return null;
+            });
 
 			log.info("MK evidence recording STOP session={} connectionId={}", sessionId, connectionId);
 
@@ -343,15 +358,16 @@ public class EvidenceRecordingService {
 		ActiveEvidenceRecording pendingLog = new ActiveEvidenceRecording(null, publisher, activeFile, startMs, sessionId,
 				userId, connectionId, clientCreated);
 
+        RecorderEndpoint recorder = null;
 		try {
 			logEvidence("START_BEGIN manual=" + manual, pendingLog, activeFile);
 			MediaPipeline pipeline = publisher.getPipeline();
 
-			RecorderEndpoint recorder = new RecorderEndpoint.Builder(pipeline, "file://" + activeFile.getAbsolutePath())
+            recorder = new RecorderEndpoint.Builder(pipeline, "file://" + activeFile.getAbsolutePath())
 					.withMediaProfile(MediaProfileSpecType.WEBM_AUDIO_ONLY).build();
 
 			long connectStartMs = System.currentTimeMillis();
-			publisher.connect(recorder, MediaType.AUDIO, false);
+            publisher.connectEvidenceRecorder(recorder);
 			logEvidence("START_CONNECTED durationMs=" + (System.currentTimeMillis() - connectStartMs), pendingLog,
 					activeFile);
 			long recordStartMs = System.currentTimeMillis();
@@ -371,6 +387,7 @@ public class EvidenceRecordingService {
 
 			return activeFile.getAbsolutePath();
 		} catch (Exception e) {
+            releaseFailedStart(publisher, recorder);
 			log.error("MK evidence continuous START failed session={} userId={} connectionId={}", sessionId,
 					userId, connectionId, e);
 			markEvidenceBackoffIfKurentoTransportFailure(e);
@@ -500,8 +517,22 @@ public class EvidenceRecordingService {
 	}
 
 	private void stopRecorder(ActiveEvidenceRecording active, File finalFile, String reason, boolean restartAfterStop) {
+        if (!active.stopScheduled.compareAndSet(false, true)) return;
+        logEvidence("DISCONNECT_REQUEST reason=" + reason, active, finalFile);
+        active.publisher.disconnectEvidenceRecorder(active.recorder).thenRun(() -> {
+            logEvidence("DISCONNECTED reason=" + reason, active, finalFile);
+            if (!executeEvidenceKurentoTask(() -> stopDisconnectedRecorder(active, finalFile, reason, restartAfterStop),
+                    "stop-disconnected " + active.connectionId)) {
+                active.state = EvidenceRecordingState.FAILED;
+                releaseRecorder(active);
+            }
+        });
+    }
+
+    private void stopDisconnectedRecorder(ActiveEvidenceRecording active, File finalFile, String reason, boolean restartAfterStop) {
 		CountDownLatch stopped = new CountDownLatch(1);
 		AtomicBoolean finalized = new AtomicBoolean(false);
+        AtomicBoolean recorderError = new AtomicBoolean(false);
 		AtomicReference<String> stoppedTimestamp = new AtomicReference<>("");
 		active.state = EvidenceRecordingState.STOPPING;
 
@@ -511,6 +542,8 @@ public class EvidenceRecordingService {
 			active.recorder.addErrorListener(new EventListener<ErrorEvent>() {
 				@Override
 				public void onEvent(ErrorEvent event) {
+                    recorderError.set(true);
+                    stopped.countDown();
 					logEvidence("ERROR code=" + event.getErrorCode() + " description=" + event.getDescription(), active,
 							finalFile);
 				}
@@ -527,22 +560,28 @@ public class EvidenceRecordingService {
 			});
 
 			long stopStartMs = System.currentTimeMillis();
-			active.recorder.stop();
+            active.recorder.stop(new Continuation<Void>() {
+                @Override public void onSuccess(Void ignored) { }
+                @Override public void onError(Throwable error) {
+                    recorderError.set(true);
+                    logEvidence("STOP_RPC_FAILED error=" + error.getMessage(), active, finalFile);
+                    stopped.countDown();
+                }
+            });
 			logEvidence("STOP_RETURNED reason=" + reason + " durationMs=" + (System.currentTimeMillis() - stopStartMs),
 					active, finalFile);
 
-			if (stopped.await(RECORDER_STOP_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+            if (stopped.await(recorderStopTimeoutMs, TimeUnit.MILLISECONDS) && !recorderError.get()) {
 				finalizeStoppedRecorder(active, finalFile, reason, stoppedTimestamp.get());
 				if (restartAfterStop) {
 					startNextContinuousSegment(active);
 				}
-			} else if (finalized.compareAndSet(false, true)) {
-				logEvidence("STOP_TIMEOUT reason=" + reason, active, finalFile);
+            } else {
+                finalized.set(true);
+                logEvidence((recorderError.get() ? "STOP_ERROR reason=" : "STOP_TIMEOUT reason=") + reason, active, finalFile);
 				active.state = EvidenceRecordingState.FAILED;
 				stopped.countDown();
-				if (restartAfterStop) {
-					startNextContinuousSegment(active);
-				}
+                releaseRecorder(active);
 			}
 		} catch (Exception e) {
 			log.error("MK evidence continuous STOP failed session={} userId={} connectionId={}", active.sessionId,
@@ -550,10 +589,8 @@ public class EvidenceRecordingService {
 			logEvidence("STOP_FAILED reason=" + reason + " error=" + e.getMessage(), active, finalFile);
 			if (isKurentoMediaObjectNotFound(e)) {
 				logEvidence("STOP_ALREADY_GONE reason=" + reason, active, finalFile);
-				finalizeStoppedRecorder(active, finalFile, reason, "media-object-not-found");
-				if (restartAfterStop) {
-					startNextContinuousSegment(active);
-				}
+                // Pipeline teardown owns native finalization; do not claim a Stopped event.
+                active.state = EvidenceRecordingState.FAILED;
 				return;
 			}
 			active.state = EvidenceRecordingState.FAILED;
@@ -561,9 +598,6 @@ public class EvidenceRecordingService {
 				logEvidence("RELEASE_SKIPPED transport-failure", active, null);
 			} else {
 				releaseRecorder(active);
-			}
-			if (restartAfterStop) {
-				startNextContinuousSegment(active);
 			}
 		}
 	}
@@ -613,15 +647,16 @@ public class EvidenceRecordingService {
 		File activeFile = new File(previous.file.getParentFile(),
 				"active_" + startMs + "_" + sanitizeFilePart(previous.connectionId) + ".webm");
 
+        RecorderEndpoint recorder = null;
 		try {
 			if (isEvidenceBackoffActive()) {
 				logEvidence("RESTART_SKIPPED evidence-backoff", previous, activeFile);
 				return;
 			}
-			RecorderEndpoint recorder = new RecorderEndpoint.Builder(previous.publisher.getPipeline(),
+            recorder = new RecorderEndpoint.Builder(previous.publisher.getPipeline(),
 					"file://" + activeFile.getAbsolutePath()).withMediaProfile(MediaProfileSpecType.WEBM_AUDIO_ONLY)
 							.build();
-			previous.publisher.connect(recorder, MediaType.AUDIO, false);
+            previous.publisher.connectEvidenceRecorder(recorder);
 			recorder.record();
 
 			ActiveEvidenceRecording next = new ActiveEvidenceRecording(recorder, previous.publisher, activeFile, startMs,
@@ -632,12 +667,21 @@ public class EvidenceRecordingService {
 					previous.sessionId, previous.userId, previous.connectionId, activeFile.getAbsolutePath());
 			logEvidence("RESTARTED", next, activeFile);
 		} catch (Exception e) {
+            releaseFailedStart(previous.publisher, recorder);
 			log.error("MK evidence continuous RESTART failed session={} userId={} connectionId={}",
 					previous.sessionId, previous.userId, previous.connectionId, e);
 			logEvidence("RESTART_FAILED error=" + e.getMessage(), previous, activeFile);
 			markEvidenceBackoffIfKurentoTransportFailure(e);
 		}
 	}
+
+    private void releaseFailedStart(PublisherEndpoint publisher, RecorderEndpoint recorder) {
+        if (recorder == null) return;
+        publisher.disconnectEvidenceRecorder(recorder).thenRun(() -> recorder.release(new Continuation<Void>() {
+            @Override public void onSuccess(Void ignored) { }
+            @Override public void onError(Throwable error) { log.warn("Failed-start recorder release failed", error); }
+        })).exceptionally(error -> { log.warn("Failed-start recorder cleanup failed", error); return null; });
+    }
 
 	private void startPendingContinuous(PendingEvidenceStart pending, String reason) {
 		if (!pending.markCompleted()) {
@@ -964,11 +1008,13 @@ public class EvidenceRecordingService {
 		return false;
 	}
 
-	private void executeEvidenceKurentoTask(Runnable task, String description) {
+    private boolean executeEvidenceKurentoTask(Runnable task, String description) {
 		try {
 			evidenceKurentoExecutor.execute(task);
+            return true;
 		} catch (RuntimeException e) {
 			log.warn("MK evidence dropped KMS task {} because queue is full or executor is unavailable", description, e);
+            return false;
 		}
 	}
 
@@ -990,6 +1036,7 @@ public class EvidenceRecordingService {
 		String connectionId;
 		long clientCreated;
 		volatile EvidenceRecordingState state = EvidenceRecordingState.RECORDING;
+        final AtomicBoolean stopScheduled = new AtomicBoolean(false);
 		volatile ScheduledFuture<?> pendingStopFuture;
 
 		ActiveEvidenceRecording(RecorderEndpoint recorder, PublisherEndpoint publisher, File file, long startMs,

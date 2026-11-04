@@ -110,6 +110,7 @@ public class KurentoParticipant extends Participant {
 	public void initPublisherEndpoint() {
 		this.publisher = new PublisherEndpoint(endpointType, this, this.participantPublicId, this.session.getPipeline(),
 				this.openviduConfig, null);
+        this.session.registerEvidencePublisher(this.publisher);
 	}
 
 	public void createPublishingEndpoint(MediaOptions mediaOptions, String streamId) {
@@ -128,10 +129,7 @@ public class KurentoParticipant extends Participant {
 			endpointConfig.addEndpointListeners(creatingPublisher, "publisher");
 			this.session.publishedStreamIds.putIfAbsent(streamId, this.getParticipantPrivateId());
 		} catch (RuntimeException e) {
-			creatingPublisher.disposeEndpoint();
-			for (MediaElement element : creatingPublisher.getMediaElements()) {
-				releaseElement(getParticipantPublicId(), element);
-			}
+            releasePublisherMedia(creatingPublisher);
 			throw e;
 		}
 	}
@@ -549,10 +547,7 @@ public class KurentoParticipant extends Participant {
 	private void releasePublisherEndpoint(EndReason reason, Long kmsDisconnectionTime) {
 		if (publisher != null) {
 			if (publisher.getEndpoint() == null) {
-				publisher.disposeEndpoint();
-				for (MediaElement element : publisher.getMediaElements()) {
-					releaseElement(getParticipantPublicId(), element);
-				}
+                releasePublisherMedia(publisher);
 				return;
 			}
 			try {
@@ -609,18 +604,28 @@ public class KurentoParticipant extends Participant {
 			log.error("Error releasing publisher endpoint of participant {}: {}", this.participantPublicId,
 					e.getMessage());
 		} finally {
-			try {
-				for (MediaElement el : releasingPublisher.getMediaElements()) {
-					releaseElement(getParticipantPublicId(), el);
-				}
-			} finally {
-				releasingPublisher.disposeEndpoint();
-			}
+            releasePublisherMedia(releasingPublisher);
 		}
 
 		endpointConfig.getCdr().stopPublisher(this.getParticipantPublicId(), releasingPublisher.getStreamId(), reason);
 		if (publisher == releasingPublisher) publisher = null;
 	}
+
+    private void releasePublisherMedia(PublisherEndpoint releasingPublisher) {
+        releasingPublisher.closeEvidenceRecorders().thenRun(() -> {
+            try {
+                for (MediaElement element : releasingPublisher.getMediaElements()) {
+                    releaseElement(getParticipantPublicId(), element);
+                }
+            } finally {
+                releasingPublisher.disposeEndpoint();
+                session.unregisterEvidencePublisher(releasingPublisher);
+            }
+        }).exceptionally(error -> {
+            log.error("Publisher media release failed after evidence disconnect", error);
+            return null;
+        });
+    }
 
 	private void releaseSubscriberEndpoint(String senderName, KurentoParticipant publisherParticipant,
 			SubscriberEndpoint subscriber, EndReason reason, boolean silent) {
@@ -765,8 +770,14 @@ public class KurentoParticipant extends Participant {
 
 	public void resetPublisherEndpoint(MediaOptions mediaOptions, PassThrough passThru) {
 		log.info("Resetting publisher endpoint for participant {}", this.getParticipantPublicId());
+        PublisherEndpoint previous = this.publisher;
 		this.publisher = new PublisherEndpoint(endpointType, this, this.getParticipantPublicId(),
 				this.session.getPipeline(), this.openviduConfig, passThru);
+        if (passThru != null && previous != null) {
+            this.publisher.inheritEvidenceRecorders(previous);
+        }
+        this.session.registerEvidencePublisher(this.publisher);
+        if (passThru != null && previous != null) this.session.unregisterEvidencePublisher(previous);
 		this.publisher.setMediaOptions(mediaOptions);
 		this.publisherLatch = new CountDownLatch(1);
 	}
