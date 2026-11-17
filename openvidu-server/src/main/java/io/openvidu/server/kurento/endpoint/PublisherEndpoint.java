@@ -98,6 +98,8 @@ public class PublisherEndpoint extends MediaEndpoint {
     }
 
     public CompletableFuture<Void> closeEvidenceRecorders() { return evidenceRecorders.close(); }
+    public CompletableFuture<Void> evidenceRecordersFinished() { return evidenceRecorders.finished(); }
+    public void finishEvidenceRecorder(RecorderEndpoint recorder) { evidenceRecorders.finish(recorder); }
 
 	private Map<String, ListenerSubscription> elementsErrorSubscriptions = new HashMap<String, ListenerSubscription>();
 

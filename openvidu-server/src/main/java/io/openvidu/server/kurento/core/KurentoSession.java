@@ -263,7 +263,9 @@ public class KurentoSession extends Session {
         synchronized (pipelineReleaseLock) {
             evidencePipelineClosing = true;
             CompletableFuture<?>[] detached = evidencePublishers.stream()
-                    .map(PublisherEndpoint::closeEvidenceRecorders).toArray(CompletableFuture[]::new);
+                    .map(publisher -> publisher.closeEvidenceRecorders()
+                            .thenCompose(ignored -> publisher.evidenceRecordersFinished()))
+                    .toArray(CompletableFuture[]::new);
             CompletableFuture.allOf(detached).thenRun(() -> closeDisconnectedPipeline(callback));
         }
     }

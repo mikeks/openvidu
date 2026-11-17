@@ -65,10 +65,22 @@ public final class EvidenceRecorderConnections {
                 .map(this::disconnect).toArray(CompletableFuture[]::new));
     }
 
+    public synchronized CompletableFuture<Void> finished() {
+        return CompletableFuture.allOf(connections.values().stream()
+                .map(connection -> connection.finished).toArray(CompletableFuture[]::new));
+    }
+
+    public void finish(RecorderEndpoint recorder) {
+        Connection connection;
+        synchronized (this) { connection = connections.remove(recorder); }
+        if (connection != null) connection.finished.complete(null);
+    }
+
     private final class Connection {
         final MediaElement source;
         final RecorderEndpoint recorder;
         final CompletableFuture<Void> detached = new CompletableFuture<>();
+        final CompletableFuture<Void> finished = new CompletableFuture<>();
         boolean started;
         ScheduledFuture<?> retry;
         Connection(MediaElement source, RecorderEndpoint recorder) { this.source = source; this.recorder = recorder; }
@@ -99,7 +111,6 @@ public final class EvidenceRecorderConnections {
             synchronized (EvidenceRecorderConnections.this) {
                 if (detached.isDone()) return;
                 if (retry != null) retry.cancel(false);
-                connections.remove(recorder, this);
             }
             detached.complete(null);
         }

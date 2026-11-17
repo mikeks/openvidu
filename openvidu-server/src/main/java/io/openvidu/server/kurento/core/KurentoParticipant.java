@@ -619,7 +619,9 @@ public class KurentoParticipant extends Participant {
                 }
             } finally {
                 releasingPublisher.disposeEndpoint();
-                session.unregisterEvidencePublisher(releasingPublisher);
+                // A detached recorder still needs its parent pipeline for its delayed stop.
+                releasingPublisher.evidenceRecordersFinished()
+                        .thenRun(() -> session.unregisterEvidencePublisher(releasingPublisher));
             }
         }).exceptionally(error -> {
             log.error("Publisher media release failed after evidence disconnect", error);

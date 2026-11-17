@@ -147,9 +147,13 @@ public class EvidenceRecordingService {
 		try {
             publisher.disconnectEvidenceRecorder(recorder).thenRunAsync(() -> {
                 try { recorder.stop(); }
-                finally { recorder.release(); }
+                finally {
+                    try { recorder.release(); }
+                    finally { publisher.finishEvidenceRecorder(recorder); }
+                }
             }, evidenceKurentoExecutor).exceptionally(error -> {
                 log.error("MK manual evidence stop failed session={} connectionId={}", sessionId, connectionId, error);
+                releaseFailedStart(publisher, recorder);
                 return null;
             });
 
@@ -213,6 +217,7 @@ public class EvidenceRecordingService {
 	}
 
 	public void stopContinuousIfParticipant(Participant participant) {
+        stop(participant.getSessionId(), participant.getParticipantPublicId());
 		EvidenceIdentityInfo info = parseEvidenceIdentityInfo(participant);
 		if (info == null || info.isSpectator) {
 			return;
@@ -525,6 +530,7 @@ public class EvidenceRecordingService {
                     "stop-disconnected " + active.connectionId)) {
                 active.state = EvidenceRecordingState.FAILED;
                 releaseRecorder(active);
+                active.publisher.finishEvidenceRecorder(active.recorder);
             }
         });
     }
@@ -599,6 +605,8 @@ public class EvidenceRecordingService {
 			} else {
 				releaseRecorder(active);
 			}
+		} finally {
+            active.publisher.finishEvidenceRecorder(active.recorder);
 		}
 	}
 
@@ -678,9 +686,16 @@ public class EvidenceRecordingService {
     private void releaseFailedStart(PublisherEndpoint publisher, RecorderEndpoint recorder) {
         if (recorder == null) return;
         publisher.disconnectEvidenceRecorder(recorder).thenRun(() -> recorder.release(new Continuation<Void>() {
-            @Override public void onSuccess(Void ignored) { }
-            @Override public void onError(Throwable error) { log.warn("Failed-start recorder release failed", error); }
-        })).exceptionally(error -> { log.warn("Failed-start recorder cleanup failed", error); return null; });
+            @Override public void onSuccess(Void ignored) { publisher.finishEvidenceRecorder(recorder); }
+            @Override public void onError(Throwable error) {
+                log.warn("Failed-start recorder release failed", error);
+                publisher.finishEvidenceRecorder(recorder);
+            }
+        })).exceptionally(error -> {
+            log.warn("Failed-start recorder cleanup failed", error);
+            publisher.finishEvidenceRecorder(recorder);
+            return null;
+        });
     }
 
 	private void startPendingContinuous(PendingEvidenceStart pending, String reason) {

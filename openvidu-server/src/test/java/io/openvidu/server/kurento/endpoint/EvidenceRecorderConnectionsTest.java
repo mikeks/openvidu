@@ -124,10 +124,26 @@ public class EvidenceRecorderConnectionsTest {
         PublisherEndpoint publisher = mock(PublisherEndpoint.class);
         CompletableFuture<Void> detached = new CompletableFuture<>();
         when(publisher.closeEvidenceRecorders()).thenReturn(detached);
+        CompletableFuture<Void> finished = new CompletableFuture<>();
+        when(publisher.evidenceRecordersFinished()).thenReturn(finished);
         session.registerEvidencePublisher(publisher);
         session.close(null);
         verify(pipeline, never()).release(any(Continuation.class));
         detached.complete(null);
+        verify(pipeline, never()).release(any(Continuation.class));
+        finished.complete(null);
         verify(pipeline).release(any(Continuation.class));
+    }
+
+    @Test public void disconnectedRecorderRemainsOwnedUntilStopCompletes() throws Exception {
+        CompletableFuture<Void> detached = guard.close();
+        callback().onSuccess(null);
+        assertTrue(detached.isDone());
+        CompletableFuture<Void> finished = guard.finished();
+        assertFalse(finished.isDone());
+        assertTrue(guard.disconnect(recorder).isDone());
+        guard.finish(recorder);
+        finished.get(1, TimeUnit.SECONDS);
+        assertTrue(guard.finished().isDone());
     }
 }
