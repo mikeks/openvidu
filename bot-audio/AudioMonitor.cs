@@ -9,6 +9,7 @@ namespace BotAudio;
 public sealed class AudioMonitor : BackgroundService
 {
     readonly HttpClient http;
+    readonly AudioSources sources = AudioSources.Load();
     readonly VadModel model;
     readonly SpeechDelivery delivery;
     readonly Dictionary<string, ListeningAssignment> listening = new();
@@ -62,7 +63,8 @@ public sealed class AudioMonitor : BackgroundService
         discovery.EnsureSuccessStatusCode();
         using var discovered = JsonDocument.Parse(await discovery.Content.ReadAsStringAsync(stop));
         var next = discovered.RootElement.GetProperty("assignments").Deserialize<List<ListeningAssignment>>(JsonOptions)!.Where(a=>a.ExpiresAt>DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()).ToList();
-        string AssignmentKey(ListeningAssignment a) => JsonSerializer.Serialize(new object[]{a.SessionId,a.UserId,a.AnalysisId});
+        if(next.Any(a=>!sources.Accepts(a.SourceId))) throw new InvalidDataException("Unknown audio source in discovery");
+        string AssignmentKey(ListeningAssignment a) => JsonSerializer.Serialize(new object[]{a.SourceId,a.SessionId,a.UserId,a.AnalysisId});
         var nextKeys=next.Select(AssignmentKey).ToHashSet();
         foreach(var old in listening.ToArray()) if(!nextKeys.Contains(old.Key)) {
             if(!observed.Contains(old.Key)) new SpeechAccumulator(old.Value,s=>delivery.Submit(s)).Finish(old.Value.ExpiresAt<=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()?"deadline":"explicit-end");
@@ -72,6 +74,7 @@ public sealed class AudioMonitor : BackgroundService
         var wanted=new Dictionary<string,(ListeningAssignment Assignment,string Stream)>();
         foreach(var p in discovered.RootElement.GetProperty("publishers").EnumerateArray()) {
             var a=p.GetProperty("assignment").Deserialize<ListeningAssignment>(JsonOptions)!;
+            if(!sources.Accepts(a.SourceId)) throw new InvalidDataException("Unknown publisher source");
             if(a.ExpiresAt<=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) continue;
             string stream=p.GetProperty("streamId").GetString()!;
             string key=JsonSerializer.Serialize(new object[]{a,stream});
@@ -92,7 +95,7 @@ public sealed class AudioMonitor : BackgroundService
                 try {
                     if (s.ProcessingFailed) { await Remove(entry.Key); return; }
                     using var response = await http.PutAsJsonAsync("bot-audio/" + s.LeaseId,
-                        new { sessionId=s.SessionId, connectionId=s.ConnectionId, streamId=s.StreamId, port=s.Port }, token);
+                        new { sourceId=s.Assignment!.SourceId, sessionId=s.SessionId, connectionId=s.ConnectionId, streamId=s.StreamId, port=s.Port }, token);
                     response.EnsureSuccessStatusCode();
                     using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
                     s.TapState = json.RootElement.GetProperty("state").GetString()!;

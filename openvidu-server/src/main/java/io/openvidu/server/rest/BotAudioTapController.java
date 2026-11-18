@@ -27,7 +27,8 @@ public class BotAudioTapController {
     private boolean enabled;
     private int maxTaps;
     private final Set<String> observedSessions = new HashSet<>();
-    private long selectionRevision;
+    private BotAudioSources sources = new BotAudioSources();
+    private final Map<Integer,Selection> selections = new LinkedHashMap<>();
     @Autowired private io.openvidu.server.config.OpenviduConfig config;
     private final ScheduledExecutorService bootstrap = Executors.newSingleThreadScheduledExecutor(
             r -> daemon(r, "BotAudioBootstrap"));
@@ -36,11 +37,12 @@ public class BotAudioTapController {
     private List<Assignment> assignments = new ArrayList<>();
     public static class Assignment {
         public String sessionId, connectionId, analysisId, mode, sttMode, language;
-        public int userId;
+        public int sourceId, userId;
         public double pauseSeconds;
         public long expiresAt;
     }
     public static class Selection {
+        public int sourceId;
         public Long revision;
         public List<Assignment> assignments;
     }
@@ -51,35 +53,56 @@ public class BotAudioTapController {
             && Arrays.asList("vad-only","dry-run","azure").contains(a.sttMode)
             && a.language!=null && a.language.length()<=32 && a.pauseSeconds>=1 && a.pauseSeconds<=10;
     }
-    private boolean selected(String session, String connection) {
-        return assignments.stream().anyMatch(a -> a.expiresAt>System.currentTimeMillis() && a.sessionId.equals(session) && a.connectionId.equals(connection));
+    private boolean selected(int sourceId, String session, String connection) {
+        return assignments.stream().anyMatch(a -> a.sourceId==sourceId && a.expiresAt>System.currentTimeMillis()
+            && a.sessionId.equals(session) && a.connectionId.equals(connection));
     }
     @PutMapping("/rooms")
-    public synchronized ResponseEntity<?> selectRooms(@RequestBody Selection selection) {
+    public synchronized ResponseEntity<?> selectRooms(@RequestBody Selection selection,
+            @RequestHeader(value=BotAudioSources.KEY_HEADER, required=false) String key) {
         if (!enabled) return ResponseEntity.status(503).body("disabled");
-        if(selection==null || selection.revision==null || selection.revision<=0 || selection.assignments==null
-            || selection.assignments.size()>4096 || selection.assignments.stream().anyMatch(a -> !valid(a)))
+        BotAudioSources.Source source = sources.authenticate(key);
+        if (sources.scoped() && source==null || !sources.scoped() && key!=null)
+            return ResponseEntity.status(403).body("unknown-source");
+        return acceptSelection(selection, source==null ? 0 : source.sourceId);
+    }
+    // Kept for legacy tests/callers; the only HTTP entry point above authenticates the source.
+    public ResponseEntity<?> selectRooms(Selection selection) { return selectRooms(selection,null); }
+    private synchronized ResponseEntity<?> acceptSelection(Selection selection, int sourceId) {
+        if(selection==null || selection.sourceId!=sourceId || selection.revision==null || selection.revision<=0 || selection.assignments==null
+            || selection.assignments.size()>4096 || selection.assignments.stream().anyMatch(a -> !valid(a) || a.sourceId!=0 && a.sourceId!=sourceId))
             return ResponseEntity.badRequest().body("invalid-selection");
         Set<String> keys=new HashSet<>();
         for(Assignment a:selection.assignments) if(!keys.add(a.sessionId+"/"+a.userId)) return ResponseEntity.badRequest().body("duplicate-user");
         com.google.gson.Gson gson=new com.google.gson.Gson();
-        if(selection.revision<selectionRevision || (selection.revision==selectionRevision
-            && !gson.toJson(selection.assignments).equals(gson.toJson(assignments))))
+        // Own a copy: caller-owned objects must not mutate an acknowledged selection.
+        Selection incoming=gson.fromJson(gson.toJson(selection),Selection.class);
+        for(Assignment a:incoming.assignments) a.sourceId=sourceId;
+        Selection previous=selections.get(sourceId);
+        if(previous!=null && (incoming.revision<previous.revision || (incoming.revision.equals(previous.revision)
+            && !gson.toJson(incoming.assignments).equals(gson.toJson(previous.assignments)))))
             return ResponseEntity.status(409).body("stale-or-conflicting-selection");
-        assignments=new ArrayList<>(selection.assignments);
+        selections.put(sourceId,incoming);
+        assignments=new ArrayList<>();
+        for(Selection item:selections.values()) assignments.addAll(item.assignments);
         observedSessions.clear(); for(Assignment a:assignments) observedSessions.add(a.sessionId);
-        selectionRevision=selection.revision; expire(); notifyAll();
-        Map<String,Object> ack=new HashMap<>(); ack.put("accepted",true); ack.put("revision",selectionRevision);
+        expire(); notifyAll();
+        Map<String,Object> ack=new HashMap<>(); ack.put("accepted",true); ack.put("revision",incoming.revision); ack.put("sourceId",sourceId);
+        org.slf4j.LoggerFactory.getLogger(BotAudioTapController.class).info(
+            "Bot audio selection source={} revision={} assignments={}",sourceId,incoming.revision,incoming.assignments.size());
         return ResponseEntity.ok(ack);
     }    @org.springframework.context.event.EventListener(org.springframework.boot.context.event.ApplicationReadyEvent.class)
     public void recoverSelection() {
-        if (enabled) bootstrap.execute(this::fetchInitialSelection);
+        if (enabled) {
+            if(sources.scoped()) for(BotAudioSources.Source source:sources.all()) bootstrap.execute(() -> fetchInitialSelection(source));
+            else bootstrap.execute(() -> fetchInitialSelection(null));
+        }
     }
-    private void fetchInitialSelection() {
+    private void fetchInitialSelection(BotAudioSources.Source source) {
         java.net.HttpURLConnection connection = null;
         boolean recovered = false;
         try {
-            String address = environment.getProperty("MAFIA_BOT_AUDIO_AS_URL", "");
+            String address = source==null ? environment.getProperty("MAFIA_BOT_AUDIO_AS_URL", "") : source.snapshotUrl;
             java.net.URL url = new java.net.URL(address);
             if (!"https".equals(url.getProtocol())) throw new IllegalArgumentException("HTTPS callback required");
             connection = (java.net.HttpURLConnection) url.openConnection();
@@ -87,6 +110,7 @@ public class BotAudioTapController {
             connection.setConnectTimeout(3000); connection.setReadTimeout(3000);
             connection.setRequestMethod("POST");
             connection.setRequestProperty("Authorization", "Bearer " + config.getOpenViduSecret());
+            if(source!=null) connection.setRequestProperty(BotAudioSources.KEY_HEADER,source.key);
             // IIS requires an explicit body length for POST, including an empty bootstrap request.
             connection.setDoOutput(true);
             connection.setFixedLengthStreamingMode(0);
@@ -97,14 +121,14 @@ public class BotAudioTapController {
             if (bytes.length > 262144) throw new IllegalArgumentException("snapshot too large");
             Selection selection = new com.google.gson.Gson().fromJson(
                     new String(bytes, java.nio.charset.StandardCharsets.UTF_8), Selection.class);
-            int status = selectRooms(selection).getStatusCodeValue();
+            int status = acceptSelection(selection,source==null ? 0 : source.sourceId).getStatusCodeValue();
             // A newer acknowledged push can win the race with this startup fetch.
             recovered = status == 200 || status == 409;
         } catch (Exception e) {
             org.slf4j.LoggerFactory.getLogger(BotAudioTapController.class)
-                .warn("Bot audio startup selection unavailable: {}", e.getClass().getSimpleName());
+                .warn("Bot audio startup selection unavailable source={}: {}", source==null ? 0 : source.sourceId, e.getClass().getSimpleName());
         } finally { if (connection != null) connection.disconnect(); }
-        if (!recovered && !bootstrap.isShutdown()) bootstrap.schedule(this::fetchInitialSelection, 10, TimeUnit.SECONDS);
+        if (!recovered && !bootstrap.isShutdown()) bootstrap.schedule(() -> fetchInitialSelection(source), 10, TimeUnit.SECONDS);
     }    @GetMapping("/publishers")
     public synchronized ResponseEntity<?> publishers() {
         if(!enabled) return ResponseEntity.status(503).body("disabled");
@@ -118,7 +142,10 @@ public class BotAudioTapController {
             Map<String,Object> item=new HashMap<>();
             item.put("assignment",a); item.put("streamId",p.getPublisherStreamId()); result.add(item);
         }
-        Map<String,Object> response=new HashMap<>(); response.put("revision",selectionRevision);
+        Map<String,Object> response=new HashMap<>(); response.put("revision",selections.containsKey(0) ? selections.get(0).revision : 0);
+        Map<Integer,Long> revisions=new LinkedHashMap<>();
+        for(Map.Entry<Integer,Selection> entry:selections.entrySet()) revisions.put(entry.getKey(),entry.getValue().revision);
+        response.put("sourceRevisions",revisions);
         response.put("assignments",assignments); response.put("publishers",result);
         return ResponseEntity.ok(response);
     }    private final Map<String, Tap> taps = new HashMap<>();
@@ -131,7 +158,7 @@ public class BotAudioTapController {
     }
     public static class Request {
         public String sessionId, connectionId, streamId;
-        public int port;
+        public int sourceId, port;
     }
     private static class Tap {
         final Request request;
@@ -144,6 +171,7 @@ public class BotAudioTapController {
     }
     @PostConstruct public void start() {
         enabled = environment.getProperty("MAFIA_BOT_AUDIO_ENABLED", Boolean.class, false);
+        sources = BotAudioSources.load(environment.getProperty("BOT_AUDIO_SOURCES_FILE", ""));
         maxTaps = Math.max(1, Math.min(128, environment.getProperty("MAFIA_BOT_AUDIO_MAX_TAPS", Integer.class, 32)));
         timer.scheduleWithFixedDelay(this::expire, 2, 2, TimeUnit.SECONDS);
     }
@@ -153,11 +181,11 @@ public class BotAudioTapController {
         if (!leaseId.matches("[a-f0-9]{32}") || request.sessionId == null || request.connectionId == null
                 || request.streamId == null || request.port < 58000 || request.port > 58998
                 || (request.port & 1) != 0) return ResponseEntity.badRequest().body("invalid-request");
-        if (!eligible(request.sessionId) || !selected(request.sessionId, request.connectionId)) return ResponseEntity.status(403).body("room-not-selected");
+        if (!eligible(request.sessionId) || !selected(request.sourceId, request.sessionId, request.connectionId)) return ResponseEntity.status(403).body("room-not-selected");
         Tap old = taps.get(leaseId);
         if (old != null) {
             Request r = old.request;
-            if (!r.sessionId.equals(request.sessionId) || !r.connectionId.equals(request.connectionId)
+            if (r.sourceId!=request.sourceId || !r.sessionId.equals(request.sessionId) || !r.connectionId.equals(request.connectionId)
                     || !r.streamId.equals(request.streamId) || r.port != request.port)
                 return ResponseEntity.status(409).body("lease-conflict");
             old.renew();
@@ -181,7 +209,7 @@ public class BotAudioTapController {
     private void attach(String id, Tap tap) {
         RtpEndpoint endpoint = null;
         try {
-            synchronized (this) { if (taps.get(id) != tap || System.nanoTime() >= tap.expires || !eligible(tap.request.sessionId) || !selected(tap.request.sessionId,tap.request.connectionId)) return; } Request r = tap.request;
+            synchronized (this) { if (taps.get(id) != tap || System.nanoTime() >= tap.expires || !eligible(tap.request.sessionId) || !selected(tap.request.sourceId,tap.request.sessionId,tap.request.connectionId)) return; } Request r = tap.request;
             Session session = findSession(r.sessionId);
             Participant p = session == null ? null : session.getParticipantByPublicId(r.connectionId);
             if (!(p instanceof KurentoParticipant) || !p.isStreaming()
@@ -200,7 +228,7 @@ public class BotAudioTapController {
             // Parallel sink, not inserted into the live player media chain.
             publisher.getEndpoint().connect(endpoint, MediaType.AUDIO);
             synchronized (this) {
-                if (taps.get(id) != tap || System.nanoTime() >= tap.expires || !eligible(tap.request.sessionId) || !selected(tap.request.sessionId,tap.request.connectionId)) {
+                if (taps.get(id) != tap || System.nanoTime() >= tap.expires || !eligible(tap.request.sessionId) || !selected(tap.request.sourceId,tap.request.sessionId,tap.request.connectionId)) {
                     release(endpoint); return;
                 }
                 tap.endpoint = endpoint;
@@ -215,7 +243,7 @@ public class BotAudioTapController {
         Iterator<Tap> it = taps.values().iterator();
         while (it.hasNext()) {
             Tap tap = it.next();
-            if (System.nanoTime() >= tap.expires || !eligible(tap.request.sessionId) || !selected(tap.request.sessionId,tap.request.connectionId)) { it.remove(); release(tap.endpoint); }
+            if (System.nanoTime() >= tap.expires || !eligible(tap.request.sessionId) || !selected(tap.request.sourceId,tap.request.sessionId,tap.request.connectionId)) { it.remove(); release(tap.endpoint); }
         }
     }
     private void release(RtpEndpoint endpoint) {

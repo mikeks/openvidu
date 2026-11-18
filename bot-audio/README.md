@@ -81,3 +81,76 @@ Speech results include preparedSeconds (prepared WAV PCM duration, including pad
 AS `BotAudioLanguages` is a comma-separated allowlist of room language codes (pilot: `ru`). It filters assignments before recognition locale mapping, so excluded rooms are not listened to even in VAD-only/dry-run mode. Missing/empty configuration means no listening assignments. Per-room STT overrides do not bypass this filter. Changes take effect when AS sends the next selection snapshot.
 
 Observer stream load metrics: `/metrics` exposes streamAverage, streamPeak and streamSampleSeconds alongside the current streamCount. Average is time-weighted concurrency using a monotonic clock, not a count of utterances or distinct users; peak includes streams that ended before collection. `/metrics?sample=1` is reserved for the single production health collector and resets the interval after reading. Plain `/metrics` and `/status` diagnostics do not reset it. The initial interval begins at process startup; later intervals begin at the prior health read. A missed health read extends the next window. A failed HTTP response after collection or failed database save can lose that interval; this is monitoring, not durable accounting. Missing fields from older observers remain null. The selected video server health page charts interval average/peak; the summary table retains the snapshot. Silence while listening counts; queued STT processing does not.
+
+
+## Multiple AS sources (staged rollout)
+
+Use `BOT_AUDIO_SOURCES_FILE=/run/mafia-audio/sources.json` in **both** the OpenVidu server and observer.
+Mount the same private JSON file read-only into both containers. Source configuration is loaded at startup;
+invalid, empty, duplicate-ID/key, or non-HTTPS configuration fails startup. Do not put keys in Git or logs.
+
+Registry shape (the example key is a placeholder, not a valid key):
+
+```json
+[{"sourceId":1,"key":"<64 hex characters>","snapshotUrl":"https://api.example/Api/Bots/GetAudioRooms.ashx?serverNum=6","resultUrl":"https://api.example/Api/Bots/AudioResult.ashx?serverNum=6"}]
+```
+
+AS `App_Data/config.json` gains `BotAudioSourceId` (positive integer) and `BotAudioSourceKey` (32 random bytes,
+encoded as 64 hex characters). `Web.config` appSetting `BotAudioSourceServers` lists upgraded video nodes.
+Production retains its existing `BotAudioServers` allowlist; the education AS synchronizes only nodes in
+`BotAudioSourceServers`, so it cannot overwrite production selections on legacy nodes. An empty list
+means no education audio assignments until rollout. No database schema or revision reset is needed.
+
+AS still uses OpenVidu Basic authentication and additionally sends `X-Mafia-AS-Key`. Its snapshot contains
+`sourceId`, `revision`, and `assignments`. OpenVidu derives the allowed source from the key and rejects an
+inconsistent ID; unknown/missing keys are rejected in source mode. Each update replaces **only** that
+source's assignments. Revisions remain independently monotonic per source, including empty selections.
+Assignment source IDs are stamped by OpenVidu, preserved in observer identities and tap leases, and echoed
+in results. Publisher discovery exposes `sourceRevisions` and combined assignments, never keys/endpoints.
+
+At startup, OpenVidu fetches each configured AS independently and retries unavailable sources. A late
+bootstrap response cannot overwrite a newer push from that source. One unreachable AS does not discard
+another source's assignments. The observer routes callbacks solely from its local registry, sending both
+the existing node Bearer credential and `X-Mafia-AS-Key`; AS validates both and verifies the result's source
+before any game/DB processing. Unknown sources cannot fall back to the production URL or trigger paid STT.
+
+Without `BOT_AUDIO_SOURCES_FILE`, upgraded binaries retain the original single-AS protocol (source 0),
+`MAFIA_BOT_AUDIO_AS_URL` bootstrap and `BOT_AUDIO_RESULT_URL` callback. Do not mix protocols on a node: a
+source-configured controller rejects legacy synchronization, and a legacy observer cannot consume scoped
+assignments. Update the controller and observer together on an **idle** node.
+
+`prepare-sources.py` generates the registry and per-AS configuration fragments outside repositories:
+
+```text
+python prepare-sources.py --server 6 --production-api https://api.mafia-game.net --test-api https://mike-pc.mafia-game.net --output <private-output-directory>
+```
+
+IDs 1/2 in this preparation script denote production/test. The protocol supports any configured positive
+integer. Generate keys once; reuse the same AS keys on subsequent nodes, changing only the callback node
+query parameter. Merge the fragments into existing config files; never replace those files wholesale.
+AS config.json is currently tracked in mafia-web: keep actual keys private and do not commit them.
+
+Rollout order:
+1. Prepare/publish the compatible AS code with source-server lists still unchanged. Stage keys on each AS.
+2. Prevent new rooms on the target node, and verify it has zero OpenVidu sessions immediately before changing it.
+3. Back up container config/images. Mount the registry and set its path on both services. Set the target node
+   in each AS source-server list; include it in production's normal audio allowlist too.
+4. Recreate **only** OpenVidu server and observer. Do not restart Kurento, TURN, Redis or nginx. This must wait
+   for drain because recreating OpenVidu disconnects rooms. Check any supervisor/watchdog before maintenance.
+5. Verify both source revisions/bootstrap, registry/auth failures, callback delivery and new test/prod rooms.
+   Keep the node closed to normal allocation until checks pass. No phone test is automated by these scripts.
+6. Roll back both services/configs together, remove the node from AS source-server lists, and disable test
+   synchronization to it. Retain old images until verification completes.
+
+Local checks: `tests/BotAudioSelectionTest.java` covers source keys, revision isolation, overlapping IDs,
+clearing, configuration validation and legacy mode. `tests/TapLeaseTest.java` covers source-owned leases.
+Observer `--self-test` uses mocked HTTP callbacks for both sources, validates rejection before STT and
+retains all legacy audio/recognition/retry tests. API `tests/BotAudioSources.Tests.ps1` runs offline.
+
+The two optional compose overlays are intentionally separate: `compose.sources.yml` belongs to the
+observer compose project; `openvidu.sources.yml` belongs to the OpenVidu compose project. Never start a
+second copy of either service. On the Linux host, restrict the registry directory/file and make the file
+readable to the observer container's app UID/GID (normally 1654), for example root:1654 with mode 0640.
+Verify the running image's user/group before applying permissions. Do not make the registry world-readable.
+The old callback environment variables are ignored while a source registry is configured; retain their
+previous values for rollback if desired.

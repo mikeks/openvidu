@@ -48,6 +48,36 @@ public class BotAudioSelectionTest {
             select(c,List.of());check(publishers(c).isEmpty(),"explicit finish removes publisher");
             rooms.remove("room");select(c,List.of(a));check(publishers(c).isEmpty(),"missing session safe");rooms.put("room",r);
             check(publishers(c).size()==1,"assignment survives late session creation");
+            // Two AS instances may reuse every numeric identity but must own separate selections.
+            Field sources=BotAudioTapController.class.getDeclaredField("sources");sources.setAccessible(true);
+            String prodKey="a".repeat(64), testKey="b".repeat(64);
+            String registry="[{\"sourceId\":1,\"key\":\""+prodKey+"\",\"snapshotUrl\":\"https://prod.invalid/snapshot\",\"resultUrl\":\"https://prod.invalid/result\"},"
+                +"{\"sourceId\":2,\"key\":\""+testKey+"\",\"snapshotUrl\":\"https://test.invalid/snapshot\",\"resultUrl\":\"https://test.invalid/result\"}]";
+            sources.set(c,io.openvidu.server.rest.BotAudioSources.parse(registry));
+            // Remove legacy state to model a clean configured startup.
+            Field selections=BotAudioTapController.class.getDeclaredField("selections");selections.setAccessible(true);((Map<?,?>)selections.get(c)).clear();
+            var prod=new BotAudioTapController.Selection();prod.sourceId=1;prod.revision=1_000_000L;prod.assignments=List.of(assignment("room","human",42));
+            var test=new BotAudioTapController.Selection();test.sourceId=2;test.revision=1L;test.assignments=List.of(assignment("room","human",42));
+            check(c.selectRooms(prod,null).getStatusCodeValue()==403,"missing source key denied");
+            check(c.selectRooms(prod,"c".repeat(64)).getStatusCodeValue()==403,"unknown source denied");
+            check(c.selectRooms(prod,testKey).getStatusCodeValue()==400,"cannot impersonate another source");
+            check(c.selectRooms(prod,prodKey).getStatusCodeValue()==200,"production selection accepted");
+            check(c.selectRooms(test,testKey).getStatusCodeValue()==200,"low test revision independent of production");
+            check(publishers(c).size()==2,"overlapping IDs are separate assignments");
+            check(c.selectRooms(test,testKey).getStatusCodeValue()==200,"scoped retry idempotent");
+            test.assignments=List.of();check(c.selectRooms(test,testKey).getStatusCodeValue()==409,"same revision different content denied");
+            test.revision=2L;check(c.selectRooms(test,testKey).getStatusCodeValue()==200,"test clearing accepted");
+            check(publishers(c).size()==1,"test clearing preserves production");
+            test.revision=1L;check(c.selectRooms(test,testKey).getStatusCodeValue()==409,"stale within source denied");
+            prod.revision++;prod.assignments=List.of();check(c.selectRooms(prod,prodKey).getStatusCodeValue()==200,"production clearing accepted");
+            check(publishers(c).isEmpty(),"all cleared");
+            String published=new com.google.gson.Gson().toJson(c.publishers().getBody());
+            check(!published.contains(prodKey) && !published.contains("https://"),"registry secrets/endpoints never exposed");
+            boolean duplicate=false;try{io.openvidu.server.rest.BotAudioSources.parse(registry.replace(testKey,prodKey));}catch(IllegalArgumentException e){duplicate=true;}
+            check(duplicate,"duplicate source keys rejected");
+            boolean insecure=false;try{io.openvidu.server.rest.BotAudioSources.parse(registry.replace("https://test","http://test"));}catch(IllegalArgumentException e){insecure=true;}
+            check(insecure,"insecure callback rejected");
+            System.out.println("PASS: source authentication, isolation, collisions, ordering, clearing and configuration validation.");
             System.out.println("PASS: user selection, modes, deadlines, revision ordering, idempotency and missing publishers.");
         }finally{c.stop();}
     }

@@ -20,6 +20,7 @@ public static class SelfTest
     }
     public static void Run()
     {
+        AudioSourcesTest.Run();
         SpeechAnalysisTest.Run();
         StreamLoadTest.Run();
         var tiny = Enumerable.Repeat(2f/32768,256).ToArray();

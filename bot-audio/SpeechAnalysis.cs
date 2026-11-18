@@ -2,7 +2,7 @@ using System.Text;
 namespace BotAudio;
 
 public sealed record ListeningAssignment(string SessionId, int UserId, string AnalysisId, string ConnectionId,
-    string Mode, string SttMode, string Language, double PauseSeconds = 3, long ExpiresAt = long.MaxValue);
+    string Mode, string SttMode, string Language, double PauseSeconds = 3, long ExpiresAt = long.MaxValue, int SourceId = 0);
 public sealed record AudioRange(int StartSample, int EndSample);
 public sealed record SpeechResult(string ResultId, ListeningAssignment Assignment, int Segment,
     string Reason, string Coverage, double AnalyzedSeconds, double SpokenSeconds,

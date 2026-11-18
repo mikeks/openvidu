@@ -7,10 +7,11 @@ public sealed class SpeechDelivery : BackgroundService
 {
     readonly Channel<PreparedSpeech> pending = Channel.CreateBounded<PreparedSpeech>(new BoundedChannelOptions(32) { FullMode=BoundedChannelFullMode.Wait });
     readonly HttpClient http;
+    readonly AudioSources sources = AudioSources.Load();
     public SpeechDelivery() : this(new HttpClientHandler { AllowAutoRedirect=false }) { }
     internal SpeechDelivery(HttpMessageHandler handler) { http=new HttpClient(handler) { Timeout=TimeSpan.FromSeconds(60) }; }
     public long Rejected, Delivered, Failed, SttFailed;
-    public bool Submit(PreparedSpeech speech) { if(pending.Writer.TryWrite(speech)) return true; Interlocked.Increment(ref Rejected); return false; }
+    public bool Submit(PreparedSpeech speech) { if(sources.Accepts(speech.Result.Assignment.SourceId) && pending.Writer.TryWrite(speech)) return true; Interlocked.Increment(ref Rejected); return false; }
     protected override async Task ExecuteAsync(CancellationToken stop)
     {
         try { await foreach(var speech in pending.Reader.ReadAllAsync(stop)) {
@@ -24,22 +25,22 @@ public sealed class SpeechDelivery : BackgroundService
             bool accepted=false;
             for(int attempt=0;attempt<8 && !accepted;attempt++) {
                 try {
-                    var uri=new Uri(Environment.GetEnvironmentVariable("BOT_AUDIO_RESULT_URL") ?? "");
-                    if(uri.Scheme!="https") throw new InvalidOperationException("HTTPS required");
-                    using var request=new HttpRequestMessage(HttpMethod.Post,uri);
-                    request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",Environment.GetEnvironmentVariable("BOT_AUDIO_OPENVIDU_SECRET"));
-                    request.Content=JsonContent.Create(result);
+                    using var request=sources.ResultRequest(result);
                     using var timeout=CancellationTokenSource.CreateLinkedTokenSource(stop); timeout.CancelAfter(TimeSpan.FromSeconds(5));
                     using var response=await http.SendAsync(request,timeout.Token);
                     if(response.IsSuccessStatusCode) {
                         using var ack=JsonDocument.Parse(await response.Content.ReadAsStringAsync(stop));
                         accepted=ack.RootElement.TryGetProperty("accepted",out var ok) && ok.GetBoolean();
                     }
+                    if(!accepted) Console.Error.WriteLine($"Audio callback not acknowledged source={result.Assignment.SourceId} result={result.ResultId} status={(int)response.StatusCode} attempt={attempt+1}");
                 } catch(OperationCanceledException) when(stop.IsCancellationRequested) { throw; }
-                catch(Exception) { }
+                catch(Exception ex) { Console.Error.WriteLine($"Audio callback failed source={result.Assignment.SourceId} result={result.ResultId} error={ex.GetType().Name} attempt={attempt+1}"); }
                 if(!accepted) await Task.Delay(TimeSpan.FromSeconds(Math.Min(30,attempt*3+1)),stop);
             }
-            if(accepted) Interlocked.Increment(ref Delivered); else Interlocked.Increment(ref Failed);
+            if(accepted) Interlocked.Increment(ref Delivered); else {
+                Interlocked.Increment(ref Failed);
+                Console.Error.WriteLine($"Audio delivery exhausted source={result.Assignment.SourceId} result={result.ResultId}");
+            }
         } } catch(OperationCanceledException) when(stop.IsCancellationRequested) { }
     }
     internal async Task<SpeechResult> Recognize(PreparedSpeech speech,CancellationToken stop)

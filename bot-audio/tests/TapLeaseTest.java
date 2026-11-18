@@ -62,6 +62,27 @@ public class TapLeaseTest {
             check(c.renew(a,request(58000)).getStatusCodeValue()==202,"active game selection survives media reconnection");
             c.remove(a);
             select(c,java.util.Arrays.asList("room"));
+            // Removing source 2 must not release source 1's tap, even for identical room/connection IDs.
+            c.remove(a);
+            String key1="a".repeat(64),key2="b".repeat(64);
+            String sourceJson="[{\"sourceId\":1,\"key\":\""+key1+"\",\"snapshotUrl\":\"https://one.invalid/s\",\"resultUrl\":\"https://one.invalid/r\"},"
+                +"{\"sourceId\":2,\"key\":\""+key2+"\",\"snapshotUrl\":\"https://two.invalid/s\",\"resultUrl\":\"https://two.invalid/r\"}]";
+            set(c,"sources",io.openvidu.server.rest.BotAudioSources.parse(sourceJson));
+            ((Map<?,?>)get(c,"selections")).clear();
+            var prod=new BotAudioTapController.Selection();prod.sourceId=1;prod.revision=100L;prod.assignments=List.of(BotAudioSelectionTest.assignment("room","human",42));
+            var test=new BotAudioTapController.Selection();test.sourceId=2;test.revision=1L;test.assignments=List.of(BotAudioSelectionTest.assignment("room","human",42));
+            c.selectRooms(prod,key1);c.selectRooms(test,key2);
+            var scoped=request(58000);scoped.sourceId=1;
+            check(c.renew(a,scoped).getStatusCodeValue()==202,"scoped tap admitted");
+            check(c.renew(a,request(58000)).getStatusCodeValue()==403,"legacy tap cannot use scoped selection");
+            var other=request(58000);other.sourceId=2;
+            check(c.renew(a,other).getStatusCodeValue()==409,"lease cannot change source");
+            test.revision++;test.assignments=List.of();c.selectRooms(test,key2);
+            check(taps.size()==1,"clearing test preserves production tap");
+            prod.revision++;prod.assignments=List.of();c.selectRooms(prod,key1);
+            check(taps.isEmpty(),"clearing own source removes its tap");
+            set(c,"sources",new io.openvidu.server.rest.BotAudioSources());
+            ((Map<?,?>)get(c,"selections")).clear();select(c,List.of("room"));
             unblock.countDown();
             // Missing KMS/session manager must fail only this tap, not the service.
             check(c.renew(a,request(58000)).getStatusCodeValue()==202,"failure queued");

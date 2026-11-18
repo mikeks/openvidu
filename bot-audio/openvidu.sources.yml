@@ -1,0 +1,8 @@
+# Merge with /opt/openvidu/docker-compose.yml and its existing overrides only.
+# Keep all existing image/environment/volume settings. Recreate openvidu-server only.
+services:
+  openvidu-server:
+    environment:
+      BOT_AUDIO_SOURCES_FILE: /run/mafia-audio/sources.json
+    volumes:
+      - /opt/mafia-audio-sources/sources.json:/run/mafia-audio/sources.json:ro
