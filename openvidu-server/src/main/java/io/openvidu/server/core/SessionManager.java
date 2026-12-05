@@ -305,8 +305,13 @@ public abstract class SessionManager {
 	}
 
 	public Session storeSessionNotActive(String sessionId, SessionProperties sessionProperties) {
-		Session sessionNotActive = this
-				.storeSessionNotActive(new Session(sessionId, sessionProperties, openviduConfig, recordingManager));
+        return storeSessionNotActive(sessionId, sessionProperties, Session.LEGACY_SOURCE_ID);
+    }
+
+    public Session storeSessionNotActive(String sessionId, SessionProperties sessionProperties, int ownerSourceId) {
+        Session candidate = new Session(sessionId, sessionProperties, openviduConfig, recordingManager);
+        candidate.setOwnerSourceId(ownerSourceId);
+        Session sessionNotActive = this.storeSessionNotActive(candidate);
 		sessionEventsHandler.onSessionCreated(sessionNotActive);
 		return sessionNotActive;
 	}

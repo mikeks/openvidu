@@ -48,15 +48,33 @@ public class BotAudioTapController {
     }
     private boolean valid(Assignment a) {
         return a != null && a.userId>0 && a.sessionId!=null && a.sessionId.length()<=256
-            && a.analysisId!=null && a.analysisId.length()<=128 && a.connectionId!=null && a.connectionId.length()<=256
+            && a.analysisId!=null && a.analysisId.length()<=128 && (a.connectionId==null || a.connectionId.length()<=256)
             && ("explicit-end".equals(a.mode) || "pause-delimited".equals(a.mode))
             && Arrays.asList("vad-only","dry-run","azure").contains(a.sttMode)
             && a.language!=null && a.language.length()<=32 && a.pauseSeconds>=1 && a.pauseSeconds<=10;
     }
     private boolean selected(int sourceId, String session, String connection) {
         return assignments.stream().anyMatch(a -> a.sourceId==sourceId && a.expiresAt>System.currentTimeMillis()
-            && a.sessionId.equals(session) && a.connectionId.equals(connection));
+            && a.sessionId.equals(session) && publisherMatches(a, connection));
     }
+    private boolean publisherMatches(Assignment a, String connection) {
+        Participant p = resolvePublisher(a);
+        return p != null && p.getParticipantPublicId().equals(connection);
+    }
+    protected Participant resolvePublisher(Assignment a) {
+        Session session = findSession(a.sessionId);
+        if (session == null) return null;
+        return session.getParticipants().stream().filter(p -> p.isStreaming() && p.getPublisherStreamId()!=null)
+            .filter(p -> {
+                try {
+                    com.google.gson.JsonObject data = com.google.gson.JsonParser.parseString(p.getServerMetadata()).getAsJsonObject();
+                    return data.has("pid") && data.get("pid").getAsInt()==a.userId
+                        && (!data.has("spec") || !data.get("spec").getAsBoolean());
+                } catch (Exception ignored) { return false; }
+            }).max(Comparator.comparingLong((Participant p) -> p.getToken().getCreatedAt())
+                .thenComparing(Participant::getParticipantPublicId)).orElse(null);
+    }
+
     @PutMapping("/rooms")
     public synchronized ResponseEntity<?> selectRooms(@RequestBody Selection selection,
             @RequestHeader(value=BotAudioSources.KEY_HEADER, required=false) String key) {
@@ -135,12 +153,16 @@ public class BotAudioTapController {
         List<Map<String,Object>> result=new ArrayList<>();
         for(Assignment a:assignments) {
             if(a.expiresAt<=System.currentTimeMillis()) continue;
-            Session session=findSession(a.sessionId);
-            if(session==null) continue;
-            Participant p=session.getParticipantByPublicId(a.connectionId);
-            if(p==null || !p.isStreaming() || p.getPublisherStreamId()==null) continue;
+            Participant p=resolvePublisher(a);
+            if(p==null) continue;
+            // Keep the AS assignment immutable: revisions compare the original snapshot.
+            Assignment resolved=new Assignment();
+            resolved.sessionId=a.sessionId; resolved.connectionId=p.getParticipantPublicId();
+            resolved.sourceId=a.sourceId; resolved.userId=a.userId; resolved.analysisId=a.analysisId;
+            resolved.mode=a.mode; resolved.sttMode=a.sttMode; resolved.language=a.language;
+            resolved.pauseSeconds=a.pauseSeconds; resolved.expiresAt=a.expiresAt;
             Map<String,Object> item=new HashMap<>();
-            item.put("assignment",a); item.put("streamId",p.getPublisherStreamId()); result.add(item);
+            item.put("assignment",resolved); item.put("streamId",p.getPublisherStreamId()); result.add(item);
         }
         Map<String,Object> response=new HashMap<>(); response.put("revision",selections.containsKey(0) ? selections.get(0).revision : 0);
         Map<Integer,Long> revisions=new LinkedHashMap<>();
@@ -176,7 +198,7 @@ public class BotAudioTapController {
         timer.scheduleWithFixedDelay(this::expire, 2, 2, TimeUnit.SECONDS);
     }
     @PutMapping("/{leaseId}")
-    public synchronized ResponseEntity<?> renew(@PathVariable String leaseId, @RequestBody Request request) {
+    public synchronized ResponseEntity<?> renew(@PathVariable("leaseId") String leaseId, @RequestBody Request request) {
         if (!enabled) return ResponseEntity.status(503).body("disabled");
         if (!leaseId.matches("[a-f0-9]{32}") || request.sessionId == null || request.connectionId == null
                 || request.streamId == null || request.port < 58000 || request.port > 58998
@@ -201,7 +223,7 @@ public class BotAudioTapController {
         return ResponseEntity.accepted().body(Collections.singletonMap("state", "pending"));
     }
     @DeleteMapping("/{leaseId}")
-    public synchronized ResponseEntity<?> remove(@PathVariable String leaseId) {
+    public synchronized ResponseEntity<?> remove(@PathVariable("leaseId") String leaseId) {
         Tap tap = taps.remove(leaseId);
         if (tap != null) release(tap.endpoint);
         return ResponseEntity.noContent().build();

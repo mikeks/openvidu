@@ -97,11 +97,35 @@ public class SessionRestController {
 	@Autowired
 	protected OpenviduConfig openviduConfig;
 
+    @Autowired private org.springframework.core.env.Environment sourceEnvironment;
+    @Autowired private javax.servlet.http.HttpServletRequest sourceRequest;
+    private BotAudioSources sessionSources = new BotAudioSources();
+
+    @javax.annotation.PostConstruct
+    public void loadSessionSources() {
+        sessionSources = BotAudioSources.load(sourceEnvironment.getProperty("BOT_AUDIO_SOURCES_FILE", ""));
+    }
+    private int requestSourceId() {
+        if (!sessionSources.scoped()) return Session.LEGACY_SOURCE_ID;
+        String key=sourceRequest.getHeader(BotAudioSources.KEY_HEADER);
+        if (key==null) return Session.LEGACY_SOURCE_ID; // Existing production clients during rollout.
+        BotAudioSources.Source source=sessionSources.authenticate(key);
+        if (source==null) throw new org.springframework.web.server.ResponseStatusException(HttpStatus.FORBIDDEN);
+        return source.sourceId;
+    }
+    private void requireSessionOwner(String sessionId) {
+        int source=requestSourceId();
+        Session session=sessionManager.getSessionWithNotActive(sessionId);
+        if (session!=null && session.getOwnerSourceId()!=source)
+            throw new org.springframework.web.server.ResponseStatusException(HttpStatus.FORBIDDEN);
+    }
+
 	@RequestMapping(value = "/sessions", method = RequestMethod.POST)
 	public ResponseEntity<?> initializeSession(@RequestBody(required = false) Map<?, ?> params) {
 
 		log.info("REST API: POST {}/sessions {}", RequestMappings.API, params != null ? params.toString() : "{}");
 
+        int ownerSourceId=requestSourceId();
 		SessionProperties sessionProperties;
 		try {
 			sessionProperties = getSessionPropertiesFromParams(params).build();
@@ -111,6 +135,7 @@ public class SessionRestController {
 
 		String sessionId;
 		if (sessionProperties.customSessionId() != null && !sessionProperties.customSessionId().isEmpty()) {
+            requireSessionOwner(sessionProperties.customSessionId());
 			if (sessionManager.getSessionWithNotActive(sessionProperties.customSessionId()) != null) {
 				return new ResponseEntity<>(HttpStatus.CONFLICT);
 			}
@@ -120,7 +145,10 @@ public class SessionRestController {
 					+ RandomStringUtils.randomAlphanumeric(9);
 		}
 
-		Session sessionNotActive = sessionManager.storeSessionNotActive(sessionId, sessionProperties);
+		Session sessionNotActive = sessionManager.storeSessionNotActive(sessionId, sessionProperties, ownerSourceId);
+        // A concurrent create must not transfer ownership of the existing session.
+        if (sessionNotActive.getOwnerSourceId()!=ownerSourceId)
+            return new ResponseEntity<>(HttpStatus.FORBIDDEN);
 		log.info("New session {} created {}", sessionId, this.sessionManager.getSessionsWithNotActive().stream()
 				.map(Session::getSessionId).collect(Collectors.toList()).toString());
 
@@ -135,6 +163,7 @@ public class SessionRestController {
 
 		log.info("REST API: GET {}/sessions/{}", RequestMappings.API, sessionId);
 
+        requireSessionOwner(sessionId);
 		Session session = this.sessionManager.getSession(sessionId);
 		if (session != null) {
 			JsonObject response = session.toJson(pendingConnections, webRtcStats);
@@ -160,6 +189,8 @@ public class SessionRestController {
 		Collection<Session> sessions = this.sessionManager.getSessionsWithNotActive();
 		JsonObject json = new JsonObject();
 		JsonArray jsonArray = new JsonArray();
+        int ownerSourceId=requestSourceId();
+        sessions=sessions.stream().filter(session -> session.getOwnerSourceId()==ownerSourceId).collect(Collectors.toList());
 		sessions.forEach(session -> {
 			JsonObject sessionJson = session.toJson(pendingConnections, webRtcStats);
 			jsonArray.add(sessionJson);
@@ -174,6 +205,7 @@ public class SessionRestController {
 
 		log.info("REST API: DELETE {}/sessions/{}", RequestMappings.API, sessionId);
 
+        requireSessionOwner(sessionId);
 		Session session = this.sessionManager.getSession(sessionId);
 		if (session != null) {
 			this.sessionManager.closeSession(sessionId, EndReason.sessionClosedByServer);
@@ -218,6 +250,7 @@ public class SessionRestController {
 
 		log.info("REST API: POST {} {}", RequestMappings.API + "/sessions/" + sessionId + "/connection",
 				params.toString());
+        requireSessionOwner(sessionId);
 
 		Session session = this.sessionManager.getSessionWithNotActive(sessionId);
 		if (session == null) {
@@ -287,7 +320,7 @@ public class SessionRestController {
 		}
 	}
 
-	@RequestMapping(value = "/sessions/{sessionId}/connection/{connectionId}", method = RequestMethod.DELETE)
+Та	@RequestMapping(value = "/sessions/{sessionId}/connection/{connectionId}", method = RequestMethod.DELETE)
 	public ResponseEntity<?> closeConnection(@PathVariable("sessionId") String sessionId,
 			@PathVariable("connectionId") String participantPublicId) {
 

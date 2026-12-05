@@ -17,13 +17,18 @@ public class TapLeaseTest {
     static Object get(Object o,String name) throws Exception {
         Field f=(o instanceof BotAudioTapController ? BotAudioTapController.class : o.getClass()).getDeclaredField(name);f.setAccessible(true);return f.get(o);
     }
+    static io.openvidu.server.core.Session publishingRoom() {
+        var room=new BotAudioSelectionTest.Room("room");
+        room.people.put("human",new BotAudioSelectionTest.Publisher("human"));
+        return room;
+    }
     static void check(boolean ok,String label){if(!ok)throw new AssertionError(label);}
     static BotAudioTapController.Request request(int port){
         BotAudioTapController.Request r=new BotAudioTapController.Request();
         r.sessionId="room";r.connectionId="human";r.streamId="stream";r.port=port;return r;
     }
     public static void main(String[] args) throws Exception {
-                io.openvidu.server.core.Session[] current = {new io.openvidu.server.core.Session("room", null, null, null)};
+                io.openvidu.server.core.Session[] current = {publishingRoom()};
         BotAudioTapController c=new BotAudioTapController() {
             protected io.openvidu.server.core.Session findSession(String id) { return "room".equals(id) ? current[0] : null; }
         };
@@ -58,7 +63,7 @@ public class TapLeaseTest {
 
             select(c,java.util.Arrays.asList("room"));
             Thread.sleep(2);
-            current[0] = new io.openvidu.server.core.Session("room", null, null, null);
+            current[0] = publishingRoom();
             check(c.renew(a,request(58000)).getStatusCodeValue()==202,"active game selection survives media reconnection");
             c.remove(a);
             select(c,java.util.Arrays.asList("room"));

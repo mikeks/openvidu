@@ -17,10 +17,15 @@ public class BotAudioSelectionTest {
         final Map<String,Participant> people=new HashMap<>();
         Room(String id) {super(id,null,null,null);}
         public Participant getParticipantByPublicId(String id) {return people.get(id);}
+        public Set<Participant> getParticipants() {return new HashSet<>(people.values());}
     }
     static class Publisher extends Participant {
-        boolean publishing=true;
+        boolean publishing=true, spectator=false;
+        int user=42;
+        long created=1;
         Publisher(String id) {super(null,null,id,null,null,null,null,null,null,null,null);}
+        public String getServerMetadata() {return "{\"pid\":"+user+",\"spec\":"+spectator+"}";}
+        public Token getToken() {return new Token(null,null,null,null) {public Long getCreatedAt(){return created;}};}
         public boolean isStreaming() {return publishing;}
         public String getPublisherStreamId() {return "stream-"+getParticipantPublicId();}
     }
@@ -28,7 +33,7 @@ public class BotAudioSelectionTest {
     static List<?> publishers(BotAudioTapController c) {return (List<?>)((Map<?,?>)c.publishers().getBody()).get("publishers");}
     public static void main(String[] args)throws Exception {
         Map<String,Room> rooms=new HashMap<>();Room r=new Room("room");Publisher human=new Publisher("human");
-        r.people.put("human",human);r.people.put("not-selected",new Publisher("not-selected"));rooms.put("room",r);
+        r.people.put("human",human);Publisher other=new Publisher("not-selected");other.user=43;r.people.put("not-selected",other);rooms.put("room",r);
         BotAudioTapController c=new BotAudioTapController(){protected Session findSession(String id){return rooms.get(id);}};
         try {
             var a=assignment("room","human",42);
@@ -36,6 +41,17 @@ public class BotAudioSelectionTest {
             Field enabled=BotAudioTapController.class.getDeclaredField("enabled");enabled.setAccessible(true);enabled.set(c,true);
             check(publishers(c).isEmpty(),"default deny");
             select(c,List.of(a));check(publishers(c).size()==1,"only assigned human, not entire room");
+            a.connectionId="unused-token";
+            check(select(c,List.of(a)).getStatusCodeValue()==200 && publishers(c).size()==1,"unused AS token resolves by user ID");
+            var resolved=(BotAudioTapController.Assignment)((Map<?,?>)publishers(c).get(0)).get("assignment");
+            check(resolved.connectionId.equals("human") && a.connectionId.equals("unused-token"),"resolved copy preserves revision snapshot");
+            Publisher newer=new Publisher("newer");newer.created=2;r.people.put("newer",newer);
+            resolved=(BotAudioTapController.Assignment)((Map<?,?>)publishers(c).get(0)).get("assignment");
+            check(resolved.connectionId.equals("newer"),"newest publishing connection wins reconnect overlap");
+            newer.spectator=true;
+            resolved=(BotAudioTapController.Assignment)((Map<?,?>)publishers(c).get(0)).get("assignment");
+            check(resolved.connectionId.equals("human"),"spectator is never selected");
+            r.people.remove("newer");
             human.publishing=false;check(publishers(c).isEmpty(),"unpublished is unavailable");human.publishing=true;
             var delayed=new BotAudioTapController.Selection();delayed.revision=revision-1;delayed.assignments=List.of();
             check(c.selectRooms(delayed).getStatusCodeValue()==409,"stale snapshot rejected");

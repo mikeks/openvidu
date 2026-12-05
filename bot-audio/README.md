@@ -154,3 +154,38 @@ readable to the observer container's app UID/GID (normally 1654), for example ro
 Verify the running image's user/group before applying permissions. Do not make the registry world-readable.
 The old callback environment variables are ignored while a source registry is configured; retain their
 previous values for rollback if desired.
+
+
+## Session ownership and publisher identity (2026-11-19)
+
+On source-aware nodes, AS attaches the existing `X-Mafia-AS-Key` header to session REST requests.
+OV derives the owner source ID from the trusted source registry, records `ownerSourceId` before
+publishing the session, and preserves it when a pending session becomes active. Lists contain only
+the caller's sessions; explicit reads, connection creation and session deletion reject foreign owners.
+Concurrent creates cannot transfer ownership. Missing headers retain legacy production source 1;
+invalid supplied keys are rejected. Nodes without a source registry keep legacy behavior.
+No new configuration or database migration is required. AS sends the header only on nodes in
+`BotAudioSourceServers`; upgraded AS still works with older OV nodes.
+
+Audio assignments identify the human by session and user ID. The controller resolves active,
+non-spectator publishers from server-provided `pid` metadata, preferring the newest token among
+active publishers with a deterministic connection-ID tie breaker. The stored AS connection ID is
+only legacy input. Discovery returns a copy containing the resolved connection ID, keeping the
+original revision snapshot immutable. Tap authorization rechecks that publisher. The existing
+observer follows stream changes without a protocol update; missing publishers remain unavailable.
+
+Deployment to server 6: `mafia-openvidu:session-ownership-20261119`. Only the OV server container
+was recreated; observer/Kurento/TURN/nginx start times were unchanged. Backup image:
+`mafia-openvidu:as-sources-20261118`; original compose override and JAR are retained under
+`/opt/mafia-deploy/ownership-20261119`. Use Docker Compose v2 (`docker compose --compatibility`),
+not v1 (incompatible ContainerConfig handling). Local tests cover publisher identity, reconnect,
+spectators, immutable snapshots, tap leases, source auth and ownership. Deployed REST checks
+verified source-2 ownership, production/legacy list filtering, foreign DELETE/create rejection,
+same-owner reuse and cleanup. AS changes are prepared locally for separate publication.
+
+
+2026-11-19 follow-up: image `mafia-openvidu:session-ownership-20261119-2` explicitly names
+both audio-tap `leaseId` path parameters. Compiling patched classes without parameter-name
+metadata exposed implicit Spring binding on PUT/DELETE, causing HTTP 500 and preventing taps.
+`BotAudioHttpBindingTest` exercises Spring MVC routing (rather than direct controller calls)
+without that compiler metadata. Deployment verification also calls the actual PUT/DELETE URLs.

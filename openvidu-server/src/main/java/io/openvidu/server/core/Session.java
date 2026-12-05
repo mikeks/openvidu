@@ -49,6 +49,10 @@ public class Session implements SessionInterface {
 	protected ConcurrentMap<String, Token> tokens = new ConcurrentHashMap<>();
 	protected final ConcurrentMap<String, Participant> participants = new ConcurrentHashMap<>();
 	protected String sessionId;
+    public static final int LEGACY_SOURCE_ID = 1;
+    private int ownerSourceId = LEGACY_SOURCE_ID;
+    public int getOwnerSourceId() { return ownerSourceId; }
+    public void setOwnerSourceId(int sourceId) { ownerSourceId = sourceId; }
 	protected String uniqueSessionId;
 	protected SessionProperties sessionProperties;
 	protected Long startTime;
@@ -84,6 +88,7 @@ public class Session implements SessionInterface {
 
 	public Session(Session previousSession) {
 		this.sessionId = previousSession.getSessionId();
+        this.ownerSourceId = previousSession.getOwnerSourceId();
 		this.startTime = previousSession.getStartTime();
 		this.uniqueSessionId = previousSession.getUniqueSessionId();
 		this.sessionProperties = previousSession.getSessionProperties();
@@ -232,6 +237,7 @@ public class Session implements SessionInterface {
 		JsonObject json = new JsonObject();
 		json.addProperty("id", this.sessionId);
 		json.addProperty("object", "session");
+		json.addProperty("ownerSourceId", ownerSourceId);
 		json.addProperty("sessionId", this.sessionId); // TODO: deprecated. Better use only "id"
 		json.addProperty("createdAt", this.startTime);
 		json.addProperty("mediaMode", this.sessionProperties.mediaMode().name());
