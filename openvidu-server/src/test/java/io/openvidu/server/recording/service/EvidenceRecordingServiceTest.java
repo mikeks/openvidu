@@ -5,17 +5,21 @@ import static org.mockito.Mockito.*;
 import java.io.File;
 import java.lang.reflect.Constructor;
 import java.nio.file.Files;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.*;
 import org.kurento.client.*;
 import org.springframework.test.util.ReflectionTestUtils;
+import io.openvidu.server.core.Session;
 import io.openvidu.server.kurento.endpoint.PublisherEndpoint;
 
 public class EvidenceRecordingServiceTest {
     private EvidenceRecordingService service;
     private RecorderEndpoint recorder;
     private PublisherEndpoint publisher;
+    private Session session;
     private File source, target;
     private Object active;
     private final AtomicReference<EventListener<StoppedEvent>> stopped = new AtomicReference<>();
@@ -25,13 +29,15 @@ public class EvidenceRecordingServiceTest {
         service = new EvidenceRecordingService(100);
         recorder = mock(RecorderEndpoint.class);
         publisher = mock(PublisherEndpoint.class);
+        session = mock(Session.class);
+        when(session.getSessionId()).thenReturn("local-test");
         when(publisher.disconnectEvidenceRecorder(recorder)).thenReturn(CompletableFuture.completedFuture(null));
         source = Files.createTempFile("recorder-test", ".webm").toFile();
         target = new File(source.getParent(), source.getName() + ".final");
         Constructor<?> constructor = Class.forName(EvidenceRecordingService.class.getName() + "$ActiveEvidenceRecording")
                 .getDeclaredConstructors()[0];
         constructor.setAccessible(true);
-        active = constructor.newInstance(recorder, publisher, source, 1L, "local-test", 1, "connection", 1L);
+        active = constructor.newInstance(recorder, publisher, source, 1L, session, "local-test", 1, "connection", 1L);
         doAnswer(call -> { stopped.set(call.getArgument(0)); return mock(ListenerSubscription.class); })
                 .when(recorder).addStoppedListener(any());
         doAnswer(call -> { error.set(call.getArgument(0)); return mock(ListenerSubscription.class); })
@@ -76,6 +82,42 @@ public class EvidenceRecordingServiceTest {
                 .when(recorder).stop(any(Continuation.class));
         stop(true); drain();
         assertFalse(target.exists()); verify(recorder).release();
+        verify(publisher, never()).getPipeline();
+    }
+    @Test public void closingSessionStopsRetiredRecordingWithoutMatchingParticipant() throws Exception {
+        @SuppressWarnings("unchecked")
+        Set<Object> tracked = (Set<Object>) ReflectionTestUtils.getField(service, "continuousRecordings");
+        tracked.add(active);
+        RecorderEndpoint currentRecorder = mock(RecorderEndpoint.class);
+        when(publisher.disconnectEvidenceRecorder(currentRecorder)).thenReturn(CompletableFuture.completedFuture(null));
+        Constructor<?> constructor = active.getClass().getDeclaredConstructors()[0];
+        constructor.setAccessible(true);
+        Object current = constructor.newInstance(currentRecorder, publisher, source, 1L,
+                session, "local-test", 2, "current", 2L);
+        tracked.add(current);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> currentByUser = (Map<String, Object>) ReflectionTestUtils.getField(service, "activeEvidenceRecordings");
+        currentByUser.put("local-test:user:2", current);
+        RecorderEndpoint otherRecorder = mock(RecorderEndpoint.class);
+        Session otherSession = mock(Session.class);
+        tracked.add(constructor.newInstance(otherRecorder, publisher, source, 1L,
+                otherSession, "other-room", 2, "other", 2L));
+
+        service.stopAllForSession(session);
+        drain();
+
+        verify(publisher).disconnectEvidenceRecorder(recorder);
+        verify(recorder).stop(any(Continuation.class));
+        verify(recorder).release();
+        verify(publisher).finishEvidenceRecorder(recorder);
+        verify(currentRecorder).stop(any(Continuation.class));
+        verify(currentRecorder).release();
+        verify(otherRecorder, never()).stop(any(Continuation.class));
+        assertFalse(currentByUser.containsKey("local-test:user:2"));
+        assertFalse(tracked.contains(active));
+        assertFalse(tracked.contains(current));
+        assertEquals("session-closing", service.start(session, null));
+        ReflectionTestUtils.invokeMethod(service, "startNextContinuousSegment", active);
         verify(publisher, never()).getPipeline();
     }
     @Test public void disconnectTimeoutCannotStartStopOrRelease() throws Exception {

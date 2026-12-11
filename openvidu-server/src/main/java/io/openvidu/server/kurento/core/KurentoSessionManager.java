@@ -121,6 +121,12 @@ public class KurentoSessionManager extends SessionManager {
 	private EvidenceRecordingService evidenceRecordingService;
 
 	@Override
+	public void closeSessionAndEmptyCollections(Session session, EndReason reason, boolean stopRecording) {
+		evidenceRecordingService.stopAllForSession(session);
+		super.closeSessionAndEmptyCollections(session, reason, stopRecording);
+	}
+
+	@Override
 	/* Protected by Session.closingLock.readLock */
 	public void joinRoom(Participant participant, String sessionId, Integer transactionId) {
 		Set<Participant> existingParticipants = null;

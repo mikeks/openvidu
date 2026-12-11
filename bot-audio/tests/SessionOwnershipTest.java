@@ -1,6 +1,7 @@
 import io.openvidu.server.rest.*;
 import io.openvidu.server.core.*;
 import io.openvidu.java.client.SessionProperties;
+import io.openvidu.server.recording.service.RecordingManager;
 import java.util.*;
 import java.lang.reflect.*;
 import static org.mockito.Mockito.*;
@@ -26,6 +27,10 @@ public class SessionOwnershipTest {
         SessionManager manager=mock(SessionManager.class);
         when(manager.getSessionWithNotActive("debug-room")).thenReturn(owned);
         when(manager.getSession("debug-room")).thenReturn(owned);
+        when(manager.getSessionWithNotActive("legacy")).thenReturn(legacy);
+        when(manager.getSession("legacy")).thenReturn(legacy);
+        Session newProductionRoom=new Session("prod-new",new SessionProperties.Builder().customSessionId("prod-new").build(),null,mock(RecordingManager.class));
+        when(manager.storeSessionNotActive(eq("prod-new"),any(),eq(1))).thenReturn(newProductionRoom);
         SessionRestController controller=new SessionRestController() {
             protected SessionProperties.Builder getSessionPropertiesFromParams(Map<?,?> p) {
                 return new SessionProperties.Builder().customSessionId((String)p.get("customSessionId"));
@@ -35,15 +40,21 @@ public class SessionOwnershipTest {
         set(controller,"sessionManager",manager);set(controller,"sessionSources",sources);set(controller,"sourceRequest",request);
         forbidden(()->controller.closeSession("debug-room"));
         forbidden(()->controller.initializeSession(Map.of("customSessionId","debug-room")));
+        forbidden(()->controller.closeConnection("debug-room","connection"));
         verify(manager,never()).closeSession(anyString(),any());
         request.addHeader(BotAudioSources.KEY_HEADER,prod);
         forbidden(()->controller.closeSession("debug-room"));
         request.removeHeader(BotAudioSources.KEY_HEADER);request.addHeader(BotAudioSources.KEY_HEADER,"c".repeat(64));
         forbidden(()->controller.closeSession("debug-room"));
         request.removeHeader(BotAudioSources.KEY_HEADER);request.addHeader(BotAudioSources.KEY_HEADER,debug);
+        forbidden(()->controller.closeSession("legacy"));
         check(controller.initializeSession(Map.of("customSessionId","debug-room")).getStatusCodeValue()==409,"owner can reuse existing room");
         check(controller.closeSession("debug-room").getStatusCodeValue()==204,"owner can close own room");
         verify(manager).closeSession(eq("debug-room"),any());
+        request.removeHeader(BotAudioSources.KEY_HEADER);
+        check(controller.closeSession("legacy").getStatusCodeValue()==204,"legacy production can close its room");
+        check(controller.initializeSession(Map.of("customSessionId","prod-new")).getStatusCodeValue()==200,"production can create a room");
+        verify(manager).storeSessionNotActive(eq("prod-new"),any(),eq(1));
         System.out.println("PASS session ownership: legacy, source keys, conflicting create, foreign deletion and active conversion");
     }
 }

@@ -9,10 +9,13 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.WeakHashMap;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ConcurrentHashMap;
@@ -77,6 +80,9 @@ public class EvidenceRecordingService {
 	private final Map<String, RecorderEndpoint> activeRecorders = new ConcurrentHashMap<>();
     private final Map<String, PublisherEndpoint> manualRecorderPublishers = new ConcurrentHashMap<>();
 	private final Map<String, ActiveEvidenceRecording> activeEvidenceRecordings = new ConcurrentHashMap<>();
+	private final Set<ActiveEvidenceRecording> continuousRecordings = ConcurrentHashMap.newKeySet();
+	// Access only while synchronized on this service; room IDs may be reused.
+	private final Set<Session> closingSessions = Collections.newSetFromMap(new WeakHashMap<Session, Boolean>());
 	private final Map<String, PendingEvidenceStart> pendingEvidenceStarts = new ConcurrentHashMap<>();
 	private final AtomicLong evidenceDisabledUntilMs = new AtomicLong(0);
 	private final ExecutorService evidenceKurentoExecutor = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
@@ -86,6 +92,9 @@ public class EvidenceRecordingService {
 			.newSingleThreadScheduledExecutor(runnable -> newDaemonThread(runnable, "MafiaEvidenceStopDelay"));
 
 	public synchronized String start(Session session, Participant participant) {
+		if (closingSessions.contains(session)) {
+			return "session-closing";
+		}
 		String connectionId = participant.getParticipantPublicId();
 		String key = session.getSessionId() + ":" + connectionId;
 
@@ -186,7 +195,45 @@ public class EvidenceRecordingService {
 		return stopContinuous(sessionId, userId);
 	}
 
-	public void startContinuousOnAudioFlowIfEligible(Session session, Participant participant) {
+	public synchronized void stopAllForSession(Session session) {
+		closingSessions.add(session);
+		String sessionId = session.getSessionId();
+
+		for (PendingEvidenceStart pending : new ArrayList<>(pendingEvidenceStarts.values())) {
+			if (pending.session == session && pendingEvidenceStarts.remove(pending.key, pending)) {
+				pending.dispose();
+			}
+		}
+
+		int stopped = 0;
+		for (ActiveEvidenceRecording active : new ArrayList<>(continuousRecordings)) {
+			if (active.session != session) {
+				continue;
+			}
+			activeEvidenceRecordings.remove(evidenceKey(sessionId, active.userId), active);
+			cancelDelayedStop(active, "session-close");
+			long stopMs = System.currentTimeMillis();
+			File finalFile = new File(active.file.getParentFile(),
+					"segment_" + active.startMs + "_" + stopMs + ".webm");
+			stopRecorder(active, finalFile, "session-close", false);
+			stopped++;
+		}
+
+		for (String key : new ArrayList<>(activeRecorders.keySet())) {
+			if (key.startsWith(sessionId + ":")) {
+				stop(sessionId, key.substring(sessionId.length() + 1));
+				stopped++;
+			}
+		}
+		if (stopped > 0) {
+			log.info("MK evidence stopping {} remaining recorders for closing session {}", stopped, sessionId);
+		}
+	}
+
+	public synchronized void startContinuousOnAudioFlowIfEligible(Session session, Participant participant) {
+		if (closingSessions.contains(session)) {
+			return;
+		}
 		EvidenceIdentityInfo info = parseEvidenceIdentityInfo(participant);
 		if (info == null || info.isSpectator) {
 			return;
@@ -317,6 +364,9 @@ public class EvidenceRecordingService {
 
 	private synchronized String startContinuous(Session session, Participant participant, int userId, long clientCreated,
 			boolean manual) {
+		if (closingSessions.contains(session)) {
+			return "session-closing";
+		}
 		if (userId <= 0) {
 			return null;
 		}
@@ -360,7 +410,7 @@ public class EvidenceRecordingService {
 		dir.mkdirs();
 
 		File activeFile = new File(dir, "active_" + startMs + "_" + sanitizeFilePart(connectionId) + ".webm");
-		ActiveEvidenceRecording pendingLog = new ActiveEvidenceRecording(null, publisher, activeFile, startMs, sessionId,
+		ActiveEvidenceRecording pendingLog = new ActiveEvidenceRecording(null, publisher, activeFile, startMs, session, sessionId,
 				userId, connectionId, clientCreated);
 
         RecorderEndpoint recorder = null;
@@ -380,9 +430,10 @@ public class EvidenceRecordingService {
 			logEvidence("START_RECORDING durationMs=" + (System.currentTimeMillis() - recordStartMs), pendingLog,
 					activeFile);
 
-			activeEvidenceRecordings.put(key,
-					new ActiveEvidenceRecording(recorder, publisher, activeFile, startMs, sessionId, userId, connectionId,
-							clientCreated));
+			ActiveEvidenceRecording active = new ActiveEvidenceRecording(recorder, publisher, activeFile, startMs,
+					session, sessionId, userId, connectionId, clientCreated);
+			continuousRecordings.add(active);
+			activeEvidenceRecordings.put(key, active);
 
 			logEvidence("STARTED manual=" + manual, activeEvidenceRecordings.get(key), activeFile);
 
@@ -606,7 +657,11 @@ public class EvidenceRecordingService {
 				releaseRecorder(active);
 			}
 		} finally {
-            active.publisher.finishEvidenceRecorder(active.recorder);
+			try {
+				active.publisher.finishEvidenceRecorder(active.recorder);
+			} finally {
+				continuousRecordings.remove(active);
+			}
 		}
 	}
 
@@ -644,7 +699,11 @@ public class EvidenceRecordingService {
 		}
 	}
 
-	private void startNextContinuousSegment(ActiveEvidenceRecording previous) {
+	private synchronized void startNextContinuousSegment(ActiveEvidenceRecording previous) {
+		if (closingSessions.contains(previous.session)) {
+			logEvidence("RESTART_SKIPPED session-closing", previous, null);
+			return;
+		}
 		String key = evidenceKey(previous.sessionId, previous.userId);
 		if (activeEvidenceRecordings.containsKey(key)) {
 			logEvidence("RESTART_SKIPPED existing-active", previous, null);
@@ -668,7 +727,8 @@ public class EvidenceRecordingService {
 			recorder.record();
 
 			ActiveEvidenceRecording next = new ActiveEvidenceRecording(recorder, previous.publisher, activeFile, startMs,
-					previous.sessionId, previous.userId, previous.connectionId, previous.clientCreated);
+					previous.session, previous.sessionId, previous.userId, previous.connectionId, previous.clientCreated);
+			continuousRecordings.add(next);
 			activeEvidenceRecordings.put(key, next);
 
 			log.info("MK evidence continuous RESTART session={} userId={} connectionId={} file={}",
@@ -1046,6 +1106,7 @@ public class EvidenceRecordingService {
 		PublisherEndpoint publisher;
 		File file;
 		long startMs;
+		Session session;
 		String sessionId;
 		int userId;
 		String connectionId;
@@ -1055,11 +1116,12 @@ public class EvidenceRecordingService {
 		volatile ScheduledFuture<?> pendingStopFuture;
 
 		ActiveEvidenceRecording(RecorderEndpoint recorder, PublisherEndpoint publisher, File file, long startMs,
-				String sessionId, int userId, String connectionId, long clientCreated) {
+				Session session, String sessionId, int userId, String connectionId, long clientCreated) {
 			this.recorder = recorder;
 			this.publisher = publisher;
 			this.file = file;
 			this.startMs = startMs;
+			this.session = session;
 			this.sessionId = sessionId;
 			this.userId = userId;
 			this.connectionId = connectionId;

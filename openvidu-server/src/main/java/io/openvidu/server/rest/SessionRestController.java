@@ -320,11 +320,12 @@ public class SessionRestController {
 		}
 	}
 
-Та	@RequestMapping(value = "/sessions/{sessionId}/connection/{connectionId}", method = RequestMethod.DELETE)
+	@RequestMapping(value = "/sessions/{sessionId}/connection/{connectionId}", method = RequestMethod.DELETE)
 	public ResponseEntity<?> closeConnection(@PathVariable("sessionId") String sessionId,
 			@PathVariable("connectionId") String participantPublicId) {
 
 		log.info("REST API: DELETE {}/sessions/{}/connection/{}", RequestMappings.API, sessionId, participantPublicId);
+		requireSessionOwner(sessionId);
 
 		Session session = this.sessionManager.getSessionWithNotActive(sessionId);
 		if (session == null) {
